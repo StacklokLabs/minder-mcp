@@ -22,6 +22,12 @@
       "groupName": "eslint monorepo",
       "matchPackageNames": ["eslint", "typescript-eslint"],
       "matchFileNames": ["ui/compliance-dashboard/**"]
+    },
+    {
+      "description": "Keep TypeScript JS AST package within typescript-eslint v8 supported range (<6.1.0)",
+      "matchDepNames": ["typescript-eslint-ts"],
+      "matchFileNames": ["ui/compliance-dashboard/**"],
+      "allowedVersions": "<6.1.0"
     }
   ]
 }
