@@ -45,7 +45,7 @@ Uses the official MCP Go SDK (`github.com/modelcontextprotocol/go-sdk/mcp`):
 - All tools are read-only
 - Register tools with `mcp.AddTool` and typed input structs
 - Set `Annotations: &mcp.ToolAnnotations{Title: "...", ReadOnlyHint: true}` for display titles and read-only hints
-- Use `*jsonschema.Schema` (`Enum`, `Minimum`, `Maximum`, `Title`, `Description`) for parameter metadata and constraints
+- Use `*jsonschema.Schema` (`Enum`, `Pattern`, `Minimum`, `Maximum`, `Title`, `Description`) for parameter metadata and constraints
 
 ## Compliance Dashboard (MCP Apps)
 

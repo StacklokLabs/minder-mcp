@@ -165,7 +165,7 @@ func TestStreamableHTTP_ToolsSchemasAuthAndResources(t *testing.T) {
 	assert.Equal(t, float64(1), limitProp["minimum"])
 	assert.Equal(t, float64(100), limitProp["maximum"])
 
-	// Verify enums and bounds on minder_list_evaluation_history
+	// Verify filter patterns and bounds on minder_list_evaluation_history
 	evalSchema, ok := byName["minder_list_evaluation_history"].InputSchema.(map[string]any)
 	require.True(t, ok)
 	evalProps, ok := evalSchema["properties"].(map[string]any)
@@ -173,19 +173,19 @@ func TestStreamableHTTP_ToolsSchemasAuthAndResources(t *testing.T) {
 
 	entityTypeProp, ok := evalProps["entity_type"].(map[string]any)
 	require.True(t, ok)
-	assert.Equal(t, []any{"repository", "artifact", "pull_request"}, entityTypeProp["enum"])
+	assert.Contains(t, entityTypeProp["pattern"], "build_environment")
 
 	evalStatusProp, ok := evalProps["evaluation_status"].(map[string]any)
 	require.True(t, ok)
-	assert.Equal(t, []any{"success", "failure", "error", "skipped", "pending"}, evalStatusProp["enum"])
+	assert.Contains(t, evalStatusProp["pattern"], "failure")
 
 	remedStatusProp, ok := evalProps["remediation_status"].(map[string]any)
 	require.True(t, ok)
-	assert.Equal(t, []any{"success", "failure", "error", "skipped", "not_available", "pending"}, remedStatusProp["enum"])
+	assert.Contains(t, remedStatusProp["pattern"], "not_available")
 
 	alertStatusProp, ok := evalProps["alert_status"].(map[string]any)
 	require.True(t, ok)
-	assert.Equal(t, []any{"on", "off", "error", "skipped", "not_available"}, alertStatusProp["enum"])
+	assert.Contains(t, alertStatusProp["pattern"], "not_available")
 
 	pageSizeProp, ok := evalProps["page_size"].(map[string]any)
 	require.True(t, ok)
@@ -221,15 +221,50 @@ func TestStreamableHTTP_ToolsSchemasAuthAndResources(t *testing.T) {
 	assert.Equal(t, []string{"fallback-config-token", "bearer-token-one", "bearer-token-two"}, capturedTokens)
 	mu.Unlock()
 
-	// 3. Verify schema validation rejects invalid enum / out-of-range limit as tool errors (IsError: true)
-	invalidEnumRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+	// 3. Verify schema validation accepts build_environment, comma-separated, and '!' exclusion filters,
+	// while rejecting invalid values and out-of-range limits as tool errors (IsError: true)
+	buildEnvRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "minder_list_evaluation_history",
+		Arguments: map[string]any{
+			"project_id":        "proj-e2e",
+			"entity_type":       "build_environment",
+			"evaluation_status": "failure,error",
+			"alert_status":      "!off,!not_available",
+		},
+	})
+	require.NoError(t, err)
+	assert.False(t, buildEnvRes.IsError, "expected valid Minder filters to pass, got: %s", getResultText(t, buildEnvRes))
+	require.NotNil(t, mockClient.evalResults.listReq)
+	assert.Equal(t, []string{"build_environment"}, mockClient.evalResults.listReq.EntityType)
+	assert.Equal(t, []string{"failure,error"}, mockClient.evalResults.listReq.Status)
+	assert.Equal(t, []string{"!off,!not_available"}, mockClient.evalResults.listReq.Alert)
+
+	invalidEntityRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "minder_list_evaluation_history",
 		Arguments: map[string]any{
 			"entity_type": "not_an_entity",
 		},
 	})
 	require.NoError(t, err)
-	assert.True(t, invalidEnumRes.IsError)
+	assert.True(t, invalidEntityRes.IsError)
+
+	invalidCommaStatusRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "minder_list_evaluation_history",
+		Arguments: map[string]any{
+			"evaluation_status": "failure,bogus",
+		},
+	})
+	require.NoError(t, err)
+	assert.True(t, invalidCommaStatusRes.IsError)
+
+	mixedIncExcRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "minder_list_evaluation_history",
+		Arguments: map[string]any{
+			"evaluation_status": "failure,!skipped",
+		},
+	})
+	require.NoError(t, err)
+	assert.True(t, mixedIncExcRes.IsError)
 
 	invalidLimitRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "minder_list_repositories",

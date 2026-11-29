@@ -3,12 +3,59 @@ package middleware
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+// InternalRequestIDHeader is an internal-only header stripped from external
+// requests and populated by the HTTP transport wrapper so MCP middleware can
+// bind tool execution lifetime to the originating HTTP request context.
+const InternalRequestIDHeader = "X-Minder-Internal-Request-Id"
+
+var inflightRequestContexts sync.Map // string -> context.Context
+
+// RegisterRequestContext registers an in-flight HTTP request context and returns
+// a random correlation token. Call UnregisterRequestContext when the HTTP request finishes.
+func RegisterRequestContext(ctx context.Context) string {
+	var buf [16]byte
+	_, _ = rand.Read(buf[:])
+	id := hex.EncodeToString(buf[:])
+	inflightRequestContexts.Store(id, ctx)
+	return id
+}
+
+// UnregisterRequestContext removes a previously registered HTTP request context.
+func UnregisterRequestContext(id string) {
+	if id != "" {
+		inflightRequestContexts.Delete(id)
+	}
+}
+
+func lookupRequestContext(id string) (context.Context, bool) {
+	v, ok := inflightRequestContexts.Load(id)
+	if !ok {
+		return nil, false
+	}
+	ctx, ok := v.(context.Context)
+	return ctx, ok
+}
+
+func mergeCancelContext(parent, httpCtx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(parent)
+	stop := context.AfterFunc(httpCtx, func() {
+		cancel(context.Cause(httpCtx))
+	})
+	return ctx, func() {
+		stop()
+		cancel(nil)
+	}
+}
 
 // contextKey is an unexported type for context keys to prevent collisions.
 // Using a struct with a name field aids debugging.
@@ -46,13 +93,20 @@ func ExtractBearerToken(header http.Header) string {
 
 // MCPAuthMiddleware returns MCP receiving middleware that resolves the authentication
 // token for each incoming request from the HTTP Authorization header, existing context,
-// or configured fallback token.
+// or configured fallback token, and propagates HTTP client disconnect cancellation.
 func MCPAuthMiddleware(fallbackToken string) mcp.Middleware {
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			var token, source string
 			if req != nil {
 				if extra := req.GetExtra(); extra != nil {
+					if reqID := extra.Header.Get(InternalRequestIDHeader); reqID != "" {
+						if httpCtx, ok := lookupRequestContext(reqID); ok {
+							var cancel context.CancelFunc
+							ctx, cancel = mergeCancelContext(ctx, httpCtx)
+							defer cancel()
+						}
+					}
 					if headerToken := ExtractBearerToken(extra.Header); headerToken != "" {
 						token = headerToken
 						source = "header"

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -134,16 +135,14 @@ func stringProp(title, description string) *jsonschema.Schema {
 	}
 }
 
-func enumProp(title, description string, values ...string) *jsonschema.Schema {
-	enums := make([]any, len(values))
-	for i, v := range values {
-		enums[i] = v
-	}
+func filterListProp(title, description string, values ...string) *jsonschema.Schema {
+	alt := strings.Join(values, "|")
+	pattern := fmt.Sprintf("^(?:|(?:%s)(?:,(?:%s))*|!(?:%s)(?:,!(?:%s))*)$", alt, alt, alt, alt)
 	return &jsonschema.Schema{
 		Type:        "string",
 		Title:       title,
 		Description: description,
-		Enum:        enums,
+		Pattern:     pattern,
 	}
 }
 
@@ -420,25 +419,29 @@ func (t *Tools) Register(s *mcp.Server) {
 				"Filter by project UUID. Omit to list from all accessible projects",
 			)),
 			prop("profile_name", stringProp(titleProfileName, "Filter evaluations by profile name")),
-			prop("entity_type", enumProp(
+			prop("entity_type", filterListProp(
 				"Entity Type",
-				"Filter by the type of entity that was evaluated",
-				"repository", "artifact", "pull_request",
+				"Filter by entity type (repository, build_environment, artifact, pull_request). "+
+					"Supports comma-separated values or '!' prefix to exclude.",
+				"repository", "build_environment", "artifact", "pull_request",
 			)),
 			prop("entity_name", stringProp("Entity Name", "Filter evaluations by entity name")),
-			prop("evaluation_status", enumProp(
+			prop("evaluation_status", filterListProp(
 				"Evaluation Status",
-				"Filter by evaluation result status",
+				"Filter by evaluation result status (success, failure, error, skipped, pending). "+
+					"Supports comma-separated values or '!' prefix to exclude.",
 				"success", "failure", "error", "skipped", "pending",
 			)),
-			prop("remediation_status", enumProp(
+			prop("remediation_status", filterListProp(
 				"Remediation Status",
-				"Filter by auto-remediation status",
+				"Filter by auto-remediation status (success, failure, error, skipped, not_available, pending). "+
+					"Supports comma-separated values or '!' prefix to exclude.",
 				"success", "failure", "error", "skipped", "not_available", "pending",
 			)),
-			prop("alert_status", enumProp(
+			prop("alert_status", filterListProp(
 				"Alert Status",
-				"Filter by alert notification status",
+				"Filter by alert notification status (on, off, error, skipped, not_available). "+
+					"Supports comma-separated values or '!' prefix to exclude.",
 				"on", "off", "error", "skipped", "not_available",
 			)),
 			prop("from", stringProp(

@@ -72,6 +72,7 @@ func newMCPServer(cfg *config.Config, logger *slog.Logger) *mcp.Server {
 		&mcp.ServerOptions{
 			Logger:       logger,
 			Capabilities: &mcp.ServerCapabilities{},
+			GetSessionID: generateSessionID,
 		},
 	)
 	mcpServer.AddReceivingMiddleware(middleware.MCPAuthMiddleware(cfg.Minder.AuthToken))
@@ -87,17 +88,16 @@ func normalizeEndpointPath(endpointPath string) string {
 }
 
 func newHTTPHandler(cfg *config.Config, logger *slog.Logger, mcpServer *mcp.Server) http.Handler {
-	mcpHandler := mcp.NewStreamableHTTPHandler(
-		func(_ *http.Request) *mcp.Server {
-			return mcpServer
-		},
-		&mcp.StreamableHTTPOptions{
-			Logger:                       logger,
-			SessionTimeout:               cfg.MCP.SessionTimeout,
-			DisableLocalhostProtection:   cfg.MCP.DisableLocalhostProtection,
-			PropagateRequestCancellation: true,
-		},
-	)
+	return newHTTPHandlerWithHeartbeat(cfg, logger, mcpServer, defaultHeartbeatInterval)
+}
+
+func newHTTPHandlerWithHeartbeat(
+	cfg *config.Config,
+	logger *slog.Logger,
+	mcpServer *mcp.Server,
+	heartbeatInterval time.Duration,
+) http.Handler {
+	mcpHandler := newMCPTransportHandler(cfg, logger, mcpServer, heartbeatInterval)
 
 	endpointPath := normalizeEndpointPath(cfg.MCP.EndpointPath)
 	mux := http.NewServeMux()
