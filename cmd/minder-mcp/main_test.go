@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -917,6 +918,22 @@ func TestHTTPHandlerNotificationsCancelledCancelsGRPC(t *testing.T) {
 			case <-time.After(25 * time.Millisecond):
 			}
 
+			// Invalid notifications/cancelled POST (missing required Accept header -> 400)
+			// must be rejected by SDK validation BEFORE cancelling the active call
+			badAcceptReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(otherCancelBody))
+			require.NoError(t, err)
+			badAcceptReq.Header.Set("Content-Type", "application/json")
+			badAcceptReq.Header.Set("Mcp-Session-Id", sessionID)
+			badAcceptResp, err := srv.Client().Do(badAcceptReq)
+			require.NoError(t, err)
+			_ = badAcceptResp.Body.Close()
+			assert.Equal(t, http.StatusBadRequest, badAcceptResp.StatusCode)
+			select {
+			case <-healthSrv.cancelled:
+				t.Fatal("rejected 400 notifications/cancelled must not cancel active RPC")
+			case <-time.After(25 * time.Millisecond):
+			}
+
 			// Same-session notifications/cancelled must cancel the blocked Minder RPC immediately
 			cancelStart := time.Now()
 			cancelReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(otherCancelBody))
@@ -1010,6 +1027,33 @@ func TestHTTPHandlerResourceSubscribeUnsubscribe(t *testing.T) {
 		}
 		require.NoError(t, json.Unmarshal(raw, &rpcResp))
 		assert.Nil(t, rpcResp.Error, "%s returned JSON-RPC error: %s", method, string(raw))
+	}
+
+	// Unknown resource URIs must be rejected with -32602 (ResourceNotFoundError)
+	// before allocating subscription entries
+	for _, method := range []string{"resources/subscribe", "resources/unsubscribe"} {
+		badBody := `{"jsonrpc":"2.0","id":3,"method":"` + method + `","params":{"uri":"ui://minder/does-not-exist"}}`
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(badBody))
+		require.NoError(t, reqErr)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Mcp-Session-Id", sessionID)
+
+		resp, doErr := srv.Client().Do(req)
+		require.NoError(t, doErr)
+		raw, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.NoError(t, readErr)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+
+		var errRPC struct {
+			Error *struct {
+				Code int `json:"code"`
+			} `json:"error"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &errRPC))
+		require.NotNil(t, errRPC.Error, "%s should reject unknown URI: %s", method, string(raw))
+		assert.Equal(t, -32602, errRPC.Error.Code)
 	}
 }
 
@@ -1139,4 +1183,370 @@ func TestHTTPHandlerRootEndpointExactMatch(t *testing.T) {
 	require.NoError(t, err)
 	_ = unregResp.Body.Close()
 	assert.Equal(t, http.StatusNotFound, unregResp.StatusCode)
+}
+
+func TestHTTPHandlerModernProtocolCancellationIsolation(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = lis.Close() }()
+
+	healthSrv := &blockingHealthServer{
+		entered:   make(chan struct{}, 1),
+		release:   make(chan struct{}),
+		cancelled: make(chan struct{}, 1),
+	}
+	grpcSrv := grpc.NewServer()
+	minderv1.RegisterHealthServiceServer(grpcSrv, healthSrv)
+	go func() { _ = grpcSrv.Serve(lis) }()
+	defer grpcSrv.Stop()
+
+	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub": "modern-isolation",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	signedTok, err := tok.SignedString([]byte("secret"))
+	require.NoError(t, err)
+
+	cfg := &config.Config{
+		Minder: config.MinderConfig{
+			AuthToken: signedTok,
+			Host:      "127.0.0.1",
+			Port:      lis.Addr().(*net.TCPAddr).Port,
+			Insecure:  true,
+		},
+		MCP: config.MCPConfig{
+			Port:         8080,
+			EndpointPath: "/mcp",
+		},
+	}
+
+	mcpServer := newMCPServer(cfg, logger)
+	tl := tools.New(cfg, logger)
+	defer tl.Close()
+	tl.Register(mcpServer)
+	resources.New(logger).Register(mcpServer)
+
+	transportHandler := newMCPTransportHandler(cfg, logger, mcpServer, defaultHeartbeatInterval)
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", transportHandler)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Start modern 2026-07-28 sessionless tools/call with id=1
+	callCtx, cancelModernStream := context.WithCancel(ctx)
+	defer cancelModernStream()
+	modernCall := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"minder_list_projects","arguments":{}}}`
+	callReq, err := http.NewRequestWithContext(callCtx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(modernCall))
+	require.NoError(t, err)
+	callReq.Header.Set("Content-Type", "application/json")
+	callReq.Header.Set("Accept", "application/json, text/event-stream")
+	callReq.Header.Set("MCP-Protocol-Version", "2026-07-28")
+	callReq.Header.Set("Mcp-Method", "tools/call")
+	callReq.Header.Set("Mcp-Name", "minder_list_projects")
+
+	go func() {
+		resp, doErr := srv.Client().Do(callReq)
+		if doErr == nil && resp != nil {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	select {
+	case <-healthSrv.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for modern tools/call to reach Minder")
+	}
+
+	// Modern calls must NOT populate activeCalls under a shared empty session key
+	assert.Equal(t, 0, transportHandler.activeCallCount())
+
+	// Cross-client notifications/cancelled for id=1 must NOT cancel the modern call
+	cancelBody := `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`
+	cancelReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(cancelBody))
+	require.NoError(t, err)
+	cancelReq.Header.Set("Content-Type", "application/json")
+	cancelReq.Header.Set("Accept", "application/json, text/event-stream")
+	cancelReq.Header.Set("MCP-Protocol-Version", "2026-07-28")
+	cancelReq.Header.Set("Mcp-Method", "notifications/cancelled")
+	cancelResp, err := srv.Client().Do(cancelReq)
+	require.NoError(t, err)
+	_ = cancelResp.Body.Close()
+
+	select {
+	case <-healthSrv.cancelled:
+		t.Fatal("modern 2026-07-28 call must not be cancelled by another client's notifications/cancelled")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Disconnecting the modern HTTP stream itself cancels the Minder RPC immediately
+	cancelModernStream()
+	select {
+	case <-healthSrv.cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("disconnecting modern 2026-07-28 HTTP stream did not cancel Minder RPC")
+	}
+}
+
+type perProjectBlockingServer struct {
+	minderv1.UnimplementedHealthServiceServer
+	minderv1.UnimplementedProjectsServiceServer
+
+	mu        sync.Mutex
+	entered   map[string]chan struct{}
+	release   map[string]chan struct{}
+	cancelled map[string]chan struct{}
+}
+
+func newPerProjectBlockingServer(ids ...string) *perProjectBlockingServer {
+	s := &perProjectBlockingServer{
+		entered:   make(map[string]chan struct{}, len(ids)),
+		release:   make(map[string]chan struct{}, len(ids)),
+		cancelled: make(map[string]chan struct{}, len(ids)),
+	}
+	for _, id := range ids {
+		s.entered[id] = make(chan struct{}, 1)
+		s.release[id] = make(chan struct{})
+		s.cancelled[id] = make(chan struct{}, 1)
+	}
+	return s
+}
+
+func (*perProjectBlockingServer) CheckHealth(context.Context, *minderv1.CheckHealthRequest) (*minderv1.CheckHealthResponse, error) {
+	return &minderv1.CheckHealthResponse{Status: "OK"}, nil
+}
+
+func (s *perProjectBlockingServer) ListChildProjects(
+	ctx context.Context,
+	req *minderv1.ListChildProjectsRequest,
+) (*minderv1.ListChildProjectsResponse, error) {
+	pid := req.GetContext().GetProjectId()
+	s.mu.Lock()
+	enteredCh := s.entered[pid]
+	releaseCh := s.release[pid]
+	cancelledCh := s.cancelled[pid]
+	s.mu.Unlock()
+
+	select {
+	case enteredCh <- struct{}{}:
+	default:
+	}
+
+	select {
+	case <-releaseCh:
+		return &minderv1.ListChildProjectsResponse{
+			Projects: []*minderv1.Project{
+				{ProjectId: "child-of-" + pid, Name: "child-of-" + pid},
+			},
+		}, nil
+	case <-ctx.Done():
+		select {
+		case cancelledCh <- struct{}{}:
+		default:
+		}
+		return nil, ctx.Err()
+	}
+}
+
+func TestHTTPHandlerLegacyBatchPerCallCancellationIsolation(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = lis.Close() }()
+
+	projSrv := newPerProjectBlockingServer("proj-11", "proj-12", "proj-21", "proj-22")
+	grpcSrv := grpc.NewServer()
+	minderv1.RegisterHealthServiceServer(grpcSrv, projSrv)
+	minderv1.RegisterProjectsServiceServer(grpcSrv, projSrv)
+	go func() { _ = grpcSrv.Serve(lis) }()
+	defer grpcSrv.Stop()
+
+	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub": "batch-isolation",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	signedTok, err := tok.SignedString([]byte("secret"))
+	require.NoError(t, err)
+
+	cfg := &config.Config{
+		Minder: config.MinderConfig{
+			AuthToken: signedTok,
+			Host:      "127.0.0.1",
+			Port:      lis.Addr().(*net.TCPAddr).Port,
+			Insecure:  true,
+		},
+		MCP: config.MCPConfig{
+			Port:         8080,
+			EndpointPath: "/mcp",
+		},
+	}
+
+	mcpServer := newMCPServer(cfg, logger)
+	tl := tools.New(cfg, logger)
+	defer tl.Close()
+	tl.Register(mcpServer)
+	resources.New(logger).Register(mcpServer)
+
+	transportHandler := newMCPTransportHandler(cfg, logger, mcpServer, defaultHeartbeatInterval)
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", transportHandler)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Initialize 2025-03-26 session (last spec version with JSON-RPC batching)
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"batch-client","version":"1.0"}}}`
+	initReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(initBody))
+	require.NoError(t, err)
+	initReq.Header.Set("Content-Type", "application/json")
+	initReq.Header.Set("Accept", "application/json, text/event-stream")
+	initResp, err := srv.Client().Do(initReq)
+	require.NoError(t, err)
+	_ = initResp.Body.Close()
+	sessionID := initResp.Header.Get("Mcp-Session-Id")
+	require.NotEmpty(t, sessionID)
+
+	// 1. Send batch [id:11, id:12], cancel ONLY id:11, and verify id:12 completes normally
+	batchBody := `[` +
+		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"minder_list_projects","arguments":{"project_id":"proj-11"}}},` +
+		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"minder_list_projects","arguments":{"project_id":"proj-12"}}}` +
+		`]`
+	type batchOutcome struct {
+		status int
+		body   []byte
+	}
+	batchDone := make(chan batchOutcome, 1)
+	go func() {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(batchBody))
+		if reqErr != nil {
+			batchDone <- batchOutcome{}
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("MCP-Protocol-Version", "2025-03-26")
+		req.Header.Set("Mcp-Session-Id", sessionID)
+		resp, doErr := srv.Client().Do(req)
+		if doErr != nil || resp == nil {
+			batchDone <- batchOutcome{}
+			return
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		batchDone <- batchOutcome{status: resp.StatusCode, body: raw}
+	}()
+
+	// Wait until BOTH batch calls reach Minder
+	for _, pid := range []string{"proj-11", "proj-12"} {
+		select {
+		case <-projSrv.entered[pid]:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for %s to enter Minder", pid)
+		}
+	}
+
+	// Cancel ONLY request 11
+	cancel11 := `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":11}}`
+	cancelReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(cancel11))
+	require.NoError(t, err)
+	cancelReq.Header.Set("Content-Type", "application/json")
+	cancelReq.Header.Set("Accept", "application/json, text/event-stream")
+	cancelReq.Header.Set("MCP-Protocol-Version", "2025-03-26")
+	cancelReq.Header.Set("Mcp-Session-Id", sessionID)
+	cancelResp, err := srv.Client().Do(cancelReq)
+	require.NoError(t, err)
+	_ = cancelResp.Body.Close()
+	assert.Equal(t, http.StatusAccepted, cancelResp.StatusCode)
+
+	// Request 11 must cancel promptly while sibling 12 stays alive
+	select {
+	case <-projSrv.cancelled["proj-11"]:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request 11 was not cancelled")
+	}
+	select {
+	case <-projSrv.cancelled["proj-12"]:
+		t.Fatal("cancelling batch member 11 must not cancel sibling 12")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Release sibling 12 and verify batch response has 11 cancelled and 12 succeeded
+	close(projSrv.release["proj-12"])
+	outcome := <-batchDone
+	assert.Equal(t, http.StatusOK, outcome.status, "batch body: %s", string(outcome.body))
+
+	var batchResps []struct {
+		ID     int `json:"id"`
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	require.NoError(t, json.Unmarshal(outcome.body, &batchResps), "batch body: %s", string(outcome.body))
+	require.Len(t, batchResps, 2)
+	byID := map[int]struct {
+		isError bool
+		text    string
+	}{}
+	for _, r := range batchResps {
+		txt := ""
+		if len(r.Result.Content) > 0 {
+			txt = r.Result.Content[0].Text
+		}
+		byID[r.ID] = struct {
+			isError bool
+			text    string
+		}{isError: r.Result.IsError, text: txt}
+	}
+	assert.True(t, byID[11].isError, "expected request 11 to fail with cancellation error")
+	assert.False(t, byID[12].isError, "expected sibling request 12 to succeed, got: %s", byID[12].text)
+	assert.Contains(t, byID[12].text, "child-of-proj-12")
+	assert.Equal(t, 0, transportHandler.activeCallCount())
+
+	// 2. Disconnecting the HTTP connection of a batch must still cancel ALL calls in that batch
+	batch2Ctx, cancelBatch2HTTP := context.WithCancel(ctx)
+	batch2Body := `[` +
+		`{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"minder_list_projects","arguments":{"project_id":"proj-21"}}},` +
+		`{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"minder_list_projects","arguments":{"project_id":"proj-22"}}}` +
+		`]`
+	go func() {
+		req, reqErr := http.NewRequestWithContext(batch2Ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(batch2Body))
+		if reqErr != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("MCP-Protocol-Version", "2025-03-26")
+		req.Header.Set("Mcp-Session-Id", sessionID)
+		resp, doErr := srv.Client().Do(req)
+		if doErr == nil && resp != nil {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	for _, pid := range []string{"proj-21", "proj-22"} {
+		select {
+		case <-projSrv.entered[pid]:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for %s to enter Minder", pid)
+		}
+	}
+
+	cancelBatch2HTTP()
+	for _, pid := range []string{"proj-21", "proj-22"} {
+		select {
+		case <-projSrv.cancelled[pid]:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("expected %s to cancel when batch HTTP connection disconnected", pid)
+		}
+	}
 }

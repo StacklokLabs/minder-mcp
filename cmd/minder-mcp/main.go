@@ -64,6 +64,13 @@ func main() {
 	}
 }
 
+func validateDashboardSubscriptionURI(uri string) error {
+	if uri != resources.DashboardURI {
+		return mcp.ResourceNotFoundError(uri)
+	}
+	return nil
+}
+
 func newMCPServer(cfg *config.Config, logger *slog.Logger) *mcp.Server {
 	mcpServer := mcp.NewServer(
 		&mcp.Implementation{
@@ -71,10 +78,20 @@ func newMCPServer(cfg *config.Config, logger *slog.Logger) *mcp.Server {
 			Version: "0.1.0",
 		},
 		&mcp.ServerOptions{
-			Logger:             logger,
-			Capabilities:       &mcp.ServerCapabilities{},
-			SubscribeHandler:   func(context.Context, *mcp.SubscribeRequest) error { return nil },
-			UnsubscribeHandler: func(context.Context, *mcp.UnsubscribeRequest) error { return nil },
+			Logger:       logger,
+			Capabilities: &mcp.ServerCapabilities{},
+			SubscribeHandler: func(_ context.Context, req *mcp.SubscribeRequest) error {
+				if req == nil || req.Params == nil {
+					return mcp.ResourceNotFoundError("")
+				}
+				return validateDashboardSubscriptionURI(req.Params.URI)
+			},
+			UnsubscribeHandler: func(_ context.Context, req *mcp.UnsubscribeRequest) error {
+				if req == nil || req.Params == nil {
+					return mcp.ResourceNotFoundError("")
+				}
+				return validateDashboardSubscriptionURI(req.Params.URI)
+			},
 		},
 	)
 	mcpServer.AddReceivingMiddleware(middleware.MCPAuthMiddleware(cfg.Minder.AuthToken))

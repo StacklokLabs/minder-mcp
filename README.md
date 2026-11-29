@@ -6,7 +6,7 @@ An MCP (Model Context Protocol) server that exposes Minder's read operations via
 
 - Read-only access to Minder resources through MCP tools
 - Supports authentication via HTTP header or environment variable
-- Streaming HTTP transport with heartbeat support
+- Streaming HTTP transport with heartbeat support (stateless `Mcp-Session-Id` operation across replicas; note that while ordinary requests work behind non-sticky load balancers, explicit legacy `notifications/cancelled` requests only cancel in-flight calls on the replica executing the call)
 - **Compliance Dashboard**: Interactive UI served as an MCP resource for MCP Apps-enabled clients
 
 ## Installation

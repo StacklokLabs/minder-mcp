@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -82,11 +83,12 @@ func rejectLocalhostRebinding(w http.ResponseWriter, r *http.Request) bool {
 }
 
 type rpcEnvelope struct {
-	ID     json.RawMessage `json:"id"`
-	Method string          `json:"method"`
-	Result json.RawMessage `json:"result"`
-	Error  json.RawMessage `json:"error"`
-	Params struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Result  json.RawMessage `json:"result"`
+	Error   json.RawMessage `json:"error"`
+	Params  struct {
 		RequestID json.RawMessage `json:"requestId"`
 		Meta      map[string]any  `json:"_meta"`
 	} `json:"params"`
@@ -194,25 +196,236 @@ func canonicalizeRequestID(raw json.RawMessage) (string, bool) {
 	return "n:" + num.String(), true
 }
 
-func extractCallAndCancelIDs(body []byte) (callIDs, cancelIDs []string) {
-	envs, ok := parseEnvelopes(body)
+func stripInternalMetaFromObj(obj map[string]json.RawMessage) bool {
+	rawParams, ok := obj["params"]
 	if !ok {
-		return nil, nil
+		return false
 	}
-	for _, env := range envs {
-		if env.Method == "notifications/cancelled" && len(bytes.TrimSpace(env.ID)) == 0 {
-			if cid, ok := canonicalizeRequestID(env.Params.RequestID); ok {
-				cancelIDs = append(cancelIDs, cid)
+	var paramsMap map[string]json.RawMessage
+	if json.Unmarshal(rawParams, &paramsMap) != nil {
+		return false
+	}
+	rawMeta, ok := paramsMap["_meta"]
+	if !ok {
+		return false
+	}
+	var metaMap map[string]json.RawMessage
+	if json.Unmarshal(rawMeta, &metaMap) != nil {
+		return false
+	}
+	if _, exists := metaMap[middleware.InternalCallMetaKey]; !exists {
+		return false
+	}
+	delete(metaMap, middleware.InternalCallMetaKey)
+	if len(metaMap) == 0 {
+		delete(paramsMap, "_meta")
+	} else if b, err := json.Marshal(metaMap); err == nil {
+		paramsMap["_meta"] = b
+	}
+	if b, err := json.Marshal(paramsMap); err == nil {
+		obj["params"] = b
+	}
+	return true
+}
+
+func sanitizeClientInternalMeta(body []byte) []byte {
+	if !bytes.Contains(body, []byte(middleware.InternalCallMetaKey)) {
+		return body
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return body
+	}
+	if trimmed[0] == '{' {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(trimmed, &obj) == nil && stripInternalMetaFromObj(obj) {
+			if out, err := json.Marshal(obj); err == nil {
+				return out
 			}
-			continue
 		}
-		if env.Method != "" {
-			if cid, ok := canonicalizeRequestID(env.ID); ok {
-				callIDs = append(callIDs, cid)
+		return body
+	}
+	if trimmed[0] == '[' {
+		var batch []map[string]json.RawMessage
+		if json.Unmarshal(trimmed, &batch) == nil {
+			changed := false
+			for _, obj := range batch {
+				if stripInternalMetaFromObj(obj) {
+					changed = true
+				}
+			}
+			if changed {
+				if out, err := json.Marshal(batch); err == nil {
+					return out
+				}
 			}
 		}
 	}
-	return callIDs, cancelIDs
+	return body
+}
+
+func injectInternalCallMeta(obj map[string]json.RawMessage, callToken string) bool {
+	tokenJSON, err := json.Marshal(callToken)
+	if err != nil {
+		return false
+	}
+	rawParams, hasParams := obj["params"]
+	trimmedParams := bytes.TrimSpace(rawParams)
+	var paramsMap map[string]json.RawMessage
+	if !hasParams || len(trimmedParams) == 0 || bytes.Equal(trimmedParams, []byte("null")) {
+		paramsMap = make(map[string]json.RawMessage)
+	} else if trimmedParams[0] == '{' {
+		if json.Unmarshal(trimmedParams, &paramsMap) != nil {
+			return false
+		}
+	} else {
+		// Leave invalid non-object params untouched so go-sdk rejects them.
+		return false
+	}
+
+	metaMap := make(map[string]json.RawMessage)
+	if rawMeta, hasMeta := paramsMap["_meta"]; hasMeta {
+		trimmedMeta := bytes.TrimSpace(rawMeta)
+		if len(trimmedMeta) > 0 && !bytes.Equal(trimmedMeta, []byte("null")) {
+			if json.Unmarshal(trimmedMeta, &metaMap) != nil {
+				return false
+			}
+		}
+	}
+	metaMap[middleware.InternalCallMetaKey] = tokenJSON
+	metaBytes, err := json.Marshal(metaMap)
+	if err != nil {
+		return false
+	}
+	paramsMap["_meta"] = metaBytes
+	paramsBytes, err := json.Marshal(paramsMap)
+	if err != nil {
+		return false
+	}
+	obj["params"] = paramsBytes
+	return true
+}
+
+type preparedLegacyCall struct {
+	canonicalID string
+	metaToken   string
+	cancel      context.CancelFunc
+}
+
+func instrumentCallObject(parentCtx context.Context, obj map[string]json.RawMessage) (preparedLegacyCall, string, bool) {
+	var env rpcEnvelope
+	rawObj, err := json.Marshal(obj)
+	if err != nil || json.Unmarshal(rawObj, &env) != nil || env.JSONRPC != "2.0" {
+		return preparedLegacyCall{}, "", false
+	}
+	if env.Method == "notifications/cancelled" && len(bytes.TrimSpace(env.ID)) == 0 {
+		if cid, ok := canonicalizeRequestID(env.Params.RequestID); ok {
+			return preparedLegacyCall{}, cid, false
+		}
+		return preparedLegacyCall{}, "", false
+	}
+	if env.Method == "" {
+		return preparedLegacyCall{}, "", false
+	}
+	cid, ok := canonicalizeRequestID(env.ID)
+	if !ok {
+		return preparedLegacyCall{}, "", false
+	}
+	itemCtx, itemCancel := context.WithCancel(parentCtx)
+	itemToken := middleware.RegisterRequestContext(itemCtx)
+	if !injectInternalCallMeta(obj, itemToken) {
+		middleware.UnregisterRequestContext(itemToken)
+		itemCancel()
+		return preparedLegacyCall{}, "", false
+	}
+	return preparedLegacyCall{
+		canonicalID: cid,
+		metaToken:   itemToken,
+		cancel:      itemCancel,
+	}, "", true
+}
+
+func prepareLegacySessionPayload(
+	parentCtx context.Context,
+	body []byte,
+) (rewritten []byte, calls []preparedLegacyCall, cancelIDs []string, isBatch bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return body, nil, nil, false
+	}
+	if trimmed[0] == '{' {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(trimmed, &obj) != nil {
+			return body, nil, nil, false
+		}
+		call, cancelID, hasCall := instrumentCallObject(parentCtx, obj)
+		if cancelID != "" {
+			cancelIDs = append(cancelIDs, cancelID)
+		}
+		if hasCall {
+			calls = append(calls, call)
+			if out, err := json.Marshal(obj); err == nil {
+				return out, calls, cancelIDs, false
+			}
+		}
+		return body, calls, cancelIDs, false
+	}
+	if trimmed[0] == '[' {
+		var batch []map[string]json.RawMessage
+		if json.Unmarshal(trimmed, &batch) != nil || len(batch) == 0 {
+			return body, nil, nil, true
+		}
+		for _, obj := range batch {
+			call, cancelID, hasCall := instrumentCallObject(parentCtx, obj)
+			if cancelID != "" {
+				cancelIDs = append(cancelIDs, cancelID)
+			}
+			if hasCall {
+				calls = append(calls, call)
+			}
+		}
+		if len(calls) > 0 {
+			if out, err := json.Marshal(batch); err == nil {
+				return out, calls, cancelIDs, true
+			}
+		}
+		return body, calls, cancelIDs, true
+	}
+	return body, nil, nil, false
+}
+
+func acceptsStreamablePOST(values []string) bool {
+	var jsonOK, streamOK bool
+	for _, val := range values {
+		for _, part := range strings.Split(val, ",") {
+			media, _, _ := strings.Cut(strings.TrimSpace(part), ";")
+			switch strings.ToLower(strings.TrimSpace(media)) {
+			case "application/json", "application/*":
+				jsonOK = true
+			case "text/event-stream", "text/*":
+				streamOK = true
+			case "*/*":
+				jsonOK = true
+				streamOK = true
+			}
+		}
+	}
+	return jsonOK && streamOK
+}
+
+func isValidLegacyBatchHeaders(header http.Header) bool {
+	mt, _, err := mime.ParseMediaType(header.Get("Content-Type"))
+	if err != nil || mt != "application/json" {
+		return false
+	}
+	if !acceptsStreamablePOST(header.Values("Accept")) {
+		return false
+	}
+	if len(header.Values("Last-Event-ID")) > 0 {
+		return false
+	}
+	pv := header.Get(mcpProtocolVersionHeader)
+	return pv == "" || pv == "2025-03-26" || pv == "2024-11-05"
 }
 
 func acceptsEventStream(values []string) bool {
@@ -226,6 +439,37 @@ func acceptsEventStream(values []string) bool {
 		}
 	}
 	return false
+}
+
+type statusCapturingWriter struct {
+	http.ResponseWriter
+	statusCode  int
+	wroteHeader bool
+}
+
+func (w *statusCapturingWriter) WriteHeader(statusCode int) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		w.statusCode = statusCode
+	}
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w *statusCapturingWriter) Write(b []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *statusCapturingWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *statusCapturingWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 type initializeSessionHeaderWriter struct {
@@ -313,40 +557,36 @@ func newMCPTransportHandler(
 	}
 }
 
-func (h *mcpTransportHandler) registerActiveCalls(
+func (h *mcpTransportHandler) registerActiveCall(
 	sessionKey string,
-	callIDs []string,
+	callID string,
 	cancel context.CancelFunc,
 ) uint64 {
 	h.callsMu.Lock()
 	defer h.callsMu.Unlock()
 	h.nextCall++
 	token := h.nextCall
-	for _, cid := range callIDs {
-		key := activeCallKey{sessionKey: sessionKey, requestID: cid}
-		byToken := h.activeCalls[key]
-		if byToken == nil {
-			byToken = make(map[uint64]context.CancelFunc)
-			h.activeCalls[key] = byToken
-		}
-		byToken[token] = cancel
+	key := activeCallKey{sessionKey: sessionKey, requestID: callID}
+	byToken := h.activeCalls[key]
+	if byToken == nil {
+		byToken = make(map[uint64]context.CancelFunc)
+		h.activeCalls[key] = byToken
 	}
+	byToken[token] = cancel
 	return token
 }
 
-func (h *mcpTransportHandler) unregisterActiveCalls(sessionKey string, callIDs []string, token uint64) {
+func (h *mcpTransportHandler) unregisterActiveCall(sessionKey, callID string, token uint64) {
 	h.callsMu.Lock()
 	defer h.callsMu.Unlock()
-	for _, cid := range callIDs {
-		key := activeCallKey{sessionKey: sessionKey, requestID: cid}
-		byToken, ok := h.activeCalls[key]
-		if !ok {
-			continue
-		}
-		delete(byToken, token)
-		if len(byToken) == 0 {
-			delete(h.activeCalls, key)
-		}
+	key := activeCallKey{sessionKey: sessionKey, requestID: callID}
+	byToken, ok := h.activeCalls[key]
+	if !ok {
+		return
+	}
+	delete(byToken, token)
+	if len(byToken) == 0 {
+		delete(h.activeCalls, key)
 	}
 }
 
@@ -465,29 +705,54 @@ func readBoundedBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	return body, true
 }
 
-func (h *mcpTransportHandler) dispatchPOSTWithTracking(
+func bindHTTPDisconnectContext(r *http.Request) func() {
+	r.Header.Del(middleware.InternalRequestIDHeader)
+	internalReqID := middleware.RegisterRequestContext(r.Context())
+	r.Header.Set(middleware.InternalRequestIDHeader, internalReqID)
+	return func() {
+		middleware.UnregisterRequestContext(internalReqID)
+	}
+}
+
+func (h *mcpTransportHandler) serveLegacySessionPOST(
 	w http.ResponseWriter,
 	r *http.Request,
-	sessionKey string,
+	sessionID string,
 	body []byte,
 ) {
-	callCtx, cancelCall := context.WithCancel(r.Context())
-	defer cancelCall()
+	cleanupHTTP := bindHTTPDisconnectContext(r)
+	defer cleanupHTTP()
 
-	r.Header.Del(middleware.InternalRequestIDHeader)
-	internalReqID := middleware.RegisterRequestContext(callCtx)
-	defer middleware.UnregisterRequestContext(internalReqID)
-	r.Header.Set(middleware.InternalRequestIDHeader, internalReqID)
+	rewritten, calls, cancelIDs, isBatch := prepareLegacySessionPayload(r.Context(), body)
+	defer func() {
+		for _, c := range calls {
+			middleware.UnregisterRequestContext(c.metaToken)
+			c.cancel()
+		}
+	}()
 
-	callIDs, cancelIDs := extractCallAndCancelIDs(body)
-	if len(cancelIDs) > 0 {
-		h.cancelActiveCalls(sessionKey, cancelIDs)
+	// Pure notification or response POST (e.g. notifications/cancelled): let go-sdk
+	// validate headers, protocol version, and JSON-RPC syntax first before cancelling.
+	if len(calls) == 0 {
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		sw := &statusCapturingWriter{ResponseWriter: w}
+		h.statelessHandler.ServeHTTP(sw, r)
+		if len(cancelIDs) > 0 && sw.statusCode >= 200 && sw.statusCode < 300 {
+			h.cancelActiveCalls(sessionID, cancelIDs)
+		}
+		return
 	}
-	if len(callIDs) > 0 {
-		token := h.registerActiveCalls(sessionKey, callIDs, cancelCall)
-		defer h.unregisterActiveCalls(sessionKey, callIDs, token)
+
+	// Register each call individually so cancelling one batch member leaves siblings intact.
+	for _, c := range calls {
+		tok := h.registerActiveCall(sessionID, c.canonicalID, c.cancel)
+		defer h.unregisterActiveCall(sessionID, c.canonicalID, tok)
+	}
+	if len(cancelIDs) > 0 && (!isBatch || isValidLegacyBatchHeaders(r.Header)) {
+		h.cancelActiveCalls(sessionID, cancelIDs)
 	}
 
+	r.Body = io.NopCloser(bytes.NewReader(rewritten))
 	h.statelessHandler.ServeHTTP(w, r)
 }
 
@@ -497,10 +762,15 @@ func (h *mcpTransportHandler) servePOST(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
+	body = sanitizeClientInternalMeta(body)
+	r.Body = io.NopCloser(bytes.NewReader(body))
 
-	// Modern >= 2026-07-28 requests and server/discover run directly via statelessHandler.
+	// Modern >= 2026-07-28 requests and server/discover use stream disconnect for
+	// cancellation and never share an activeCalls namespace across sessionless clients.
 	if isModernOrDiscoverPayload(r.Header, body) {
-		h.dispatchPOSTWithTracking(w, r, "", body)
+		cleanupHTTP := bindHTTPDisconnectContext(r)
+		defer cleanupHTTP()
+		h.statelessHandler.ServeHTTP(w, r)
 		return
 	}
 
@@ -511,17 +781,18 @@ func (h *mcpTransportHandler) servePOST(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		r.Header.Del(mcpSessionIDHeader)
-		h.dispatchPOSTWithTracking(w, r, sessionID, body)
+		h.serveLegacySessionPOST(w, r, sessionID, body)
 		return
 	}
 
 	if isLegacyInitializePayload(body) {
-		mintedSessionID := generateSessionID()
+		cleanupHTTP := bindHTTPDisconnectContext(r)
+		defer cleanupHTTP()
 		iw := &initializeSessionHeaderWriter{
 			ResponseWriter: w,
-			sessionID:      mintedSessionID,
+			sessionID:      generateSessionID(),
 		}
-		h.dispatchPOSTWithTracking(iw, r, mintedSessionID, body)
+		h.statelessHandler.ServeHTTP(iw, r)
 		return
 	}
 

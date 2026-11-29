@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 
@@ -17,6 +18,11 @@ import (
 // requests and populated by the HTTP transport wrapper so MCP middleware can
 // bind tool execution lifetime to the originating HTTP request context.
 const InternalRequestIDHeader = "X-Minder-Internal-Request-Id"
+
+// InternalCallMetaKey is an internal-only _meta key stripped from external
+// payloads and injected per JSON-RPC call by the HTTP transport wrapper so each
+// call in a batch has an isolated cancellation context.
+const InternalCallMetaKey = "io.stacklok.minder.internal/call-id"
 
 var inflightRequestContexts sync.Map // string -> context.Context
 
@@ -91,20 +97,47 @@ func ExtractBearerToken(header http.Header) string {
 	return ""
 }
 
+func extractPerCallContext(req mcp.Request) context.Context {
+	if req == nil {
+		return nil
+	}
+	params := req.GetParams()
+	if params == nil || reflect.ValueOf(params).IsNil() {
+		return nil
+	}
+	meta := params.GetMeta()
+	if meta == nil {
+		return nil
+	}
+	callToken, ok := meta[InternalCallMetaKey].(string)
+	if !ok {
+		return nil
+	}
+	delete(meta, InternalCallMetaKey)
+	if len(meta) == 0 {
+		params.SetMeta(nil)
+	}
+	if itemCtx, found := lookupRequestContext(callToken); found {
+		return itemCtx
+	}
+	return nil
+}
+
 // MCPAuthMiddleware returns MCP receiving middleware that resolves the authentication
 // token for each incoming request from the HTTP Authorization header, existing context,
-// or configured fallback token, and propagates HTTP client disconnect cancellation.
+// or configured fallback token, and propagates per-call or HTTP disconnect cancellation.
 func MCPAuthMiddleware(fallbackToken string) mcp.Middleware {
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			var token, source string
+			targetCtx := extractPerCallContext(req)
 			if req != nil {
 				if extra := req.GetExtra(); extra != nil {
-					if reqID := extra.Header.Get(InternalRequestIDHeader); reqID != "" {
-						if httpCtx, ok := lookupRequestContext(reqID); ok {
-							var cancel context.CancelFunc
-							ctx, cancel = mergeCancelContext(ctx, httpCtx)
-							defer cancel()
+					if targetCtx == nil {
+						if reqID := extra.Header.Get(InternalRequestIDHeader); reqID != "" {
+							if httpCtx, ok := lookupRequestContext(reqID); ok {
+								targetCtx = httpCtx
+							}
 						}
 					}
 					if headerToken := ExtractBearerToken(extra.Header); headerToken != "" {
@@ -112,6 +145,11 @@ func MCPAuthMiddleware(fallbackToken string) mcp.Middleware {
 						source = "header"
 					}
 				}
+			}
+			if targetCtx != nil {
+				var cancel context.CancelFunc
+				ctx, cancel = mergeCancelContext(ctx, targetCtx)
+				defer cancel()
 			}
 			if token == "" {
 				if existing := TokenFromContext(ctx); existing != "" {
