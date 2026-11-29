@@ -123,7 +123,7 @@ curl http://localhost:9090/mcp -X POST \
 
 ### "session not found" / "Invalid session ID" error
 
-Ensure the server has CORS properly configured with `Access-Control-Expose-Headers: Mcp-Session-Id` so the browser can read the session ID from `initialize` responses, and start a fresh session if the previous session was deleted or exceeded `MCP_SESSION_TIMEOUT`.
+Ensure the server has CORS properly configured with `Access-Control-Expose-Headers: Mcp-Session-Id` so the browser can read the `mcp-session-<uuid>` session ID returned by `initialize` responses.
 
 ### Dashboard shows 0 repos/profiles
 

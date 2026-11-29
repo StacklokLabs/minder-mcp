@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -56,74 +57,6 @@ func isValidSessionIDFormat(id string) bool {
 	return err == nil
 }
 
-type sessionState int
-
-const (
-	sessionInvalid sessionState = iota
-	sessionTerminated
-	sessionLocalActive
-	sessionForeignActive
-)
-
-type sessionTracker struct {
-	mu         sync.Mutex
-	local      map[string]time.Time
-	terminated map[string]time.Time
-}
-
-func newSessionTracker() *sessionTracker {
-	return &sessionTracker{
-		local:      make(map[string]time.Time),
-		terminated: make(map[string]time.Time),
-	}
-}
-
-func (t *sessionTracker) recordCreated(id string, now time.Time) {
-	if id == "" {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.local[id] = now
-	delete(t.terminated, id)
-	if len(t.terminated) > 1024 {
-		cutoff := now.Add(-2 * time.Hour)
-		for k, ts := range t.terminated {
-			if ts.Before(cutoff) {
-				delete(t.terminated, k)
-			}
-		}
-	}
-}
-
-func (t *sessionTracker) markTerminated(id string, now time.Time) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	delete(t.local, id)
-	t.terminated[id] = now
-}
-
-func (t *sessionTracker) classify(id string, now time.Time, timeout time.Duration) sessionState {
-	if !isValidSessionIDFormat(id) {
-		return sessionInvalid
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if _, dead := t.terminated[id]; dead {
-		return sessionTerminated
-	}
-	if lastActive, ok := t.local[id]; ok {
-		if timeout > 0 && now.Sub(lastActive) >= timeout {
-			delete(t.local, id)
-			t.terminated[id] = now
-			return sessionTerminated
-		}
-		t.local[id] = now
-		return sessionLocalActive
-	}
-	return sessionForeignActive
-}
-
 func isLoopbackAddr(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -148,15 +81,6 @@ func rejectLocalhostRebinding(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
-func findServerSession(mcpServer *mcp.Server, sessionID string) *mcp.ServerSession {
-	for sess := range mcpServer.Sessions() {
-		if sess.ID() == sessionID {
-			return sess
-		}
-	}
-	return nil
-}
-
 type rpcEnvelope struct {
 	Method string `json:"method"`
 	Params struct {
@@ -164,15 +88,36 @@ type rpcEnvelope struct {
 	} `json:"params"`
 }
 
-func isModernOrDiscoverPayload(header http.Header, body []byte) bool {
-	if header.Get(mcpProtocolVersionHeader) >= protocolVersionModern {
-		return true
-	}
+func anyEnvelopeMatches(body []byte, pred func(rpcEnvelope) bool) bool {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
 		return false
 	}
-	checkEnv := func(env rpcEnvelope) bool {
+	if trimmed[0] == '{' {
+		var env rpcEnvelope
+		if json.Unmarshal(trimmed, &env) == nil {
+			return pred(env)
+		}
+		return false
+	}
+	if trimmed[0] == '[' {
+		var batch []rpcEnvelope
+		if json.Unmarshal(trimmed, &batch) == nil {
+			for _, env := range batch {
+				if pred(env) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isModernOrDiscoverPayload(header http.Header, body []byte) bool {
+	if header.Get(mcpProtocolVersionHeader) >= protocolVersionModern {
+		return true
+	}
+	return anyEnvelopeMatches(body, func(env rpcEnvelope) bool {
 		if env.Method == "server/discover" || env.Method == "subscriptions/listen" {
 			return true
 		}
@@ -182,25 +127,13 @@ func isModernOrDiscoverPayload(header http.Header, body []byte) bool {
 			}
 		}
 		return false
-	}
-	if trimmed[0] == '{' {
-		var env rpcEnvelope
-		if json.Unmarshal(trimmed, &env) == nil {
-			return checkEnv(env)
-		}
-		return false
-	}
-	if trimmed[0] == '[' {
-		var batch []rpcEnvelope
-		if json.Unmarshal(trimmed, &batch) == nil {
-			for _, env := range batch {
-				if checkEnv(env) {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	})
+}
+
+func isLegacyInitializePayload(body []byte) bool {
+	return anyEnvelopeMatches(body, func(env rpcEnvelope) bool {
+		return env.Method == "initialize"
+	})
 }
 
 func acceptsEventStream(values []string) bool {
@@ -216,53 +149,51 @@ func acceptsEventStream(values []string) bool {
 	return false
 }
 
-type sessionCapturingWriter struct {
+type initializeSessionHeaderWriter struct {
 	http.ResponseWriter
-	onHeader func(sessionID string)
-	captured bool
+	sessionID   string
+	wroteHeader bool
 }
 
-func (w *sessionCapturingWriter) recordOnce() {
-	if w.captured {
-		return
+func (w *initializeSessionHeaderWriter) WriteHeader(statusCode int) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		if statusCode >= 200 && statusCode < 300 && w.Header().Get(mcpSessionIDHeader) == "" {
+			w.Header().Set(mcpSessionIDHeader, w.sessionID)
+		}
 	}
-	w.captured = true
-	if sid := w.Header().Get(mcpSessionIDHeader); sid != "" && w.onHeader != nil {
-		w.onHeader(sid)
-	}
-}
-
-func (w *sessionCapturingWriter) WriteHeader(statusCode int) {
-	w.recordOnce()
 	w.ResponseWriter.WriteHeader(statusCode)
 }
 
-func (w *sessionCapturingWriter) Write(b []byte) (int, error) {
-	w.recordOnce()
+func (w *initializeSessionHeaderWriter) Write(b []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
 	return w.ResponseWriter.Write(b)
 }
 
-func (w *sessionCapturingWriter) Flush() {
+func (w *initializeSessionHeaderWriter) Flush() {
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
 }
 
-func (w *sessionCapturingWriter) Unwrap() http.ResponseWriter {
+func (w *initializeSessionHeaderWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
-// mcpTransportHandler coordinates stateful legacy sessions, stateless modern (2026-07-28+)
-// requests, cross-replica session continuity, 30s GET SSE heartbeats, and immediate
-// in-flight gRPC cancellation on client HTTP disconnect.
+// mcpTransportHandler serves both modern sessionless MCP (2026-07-28+) and legacy
+// Mcp-Session-Id clients statelessly across replicas with zero retained idle-session
+// state, 30s GET SSE heartbeats, and immediate gRPC cancellation on HTTP disconnect.
 type mcpTransportHandler struct {
 	cfg               *config.Config
-	mcpServer         *mcp.Server
-	statefulHandler   *mcp.StreamableHTTPHandler
 	statelessHandler  *mcp.StreamableHTTPHandler
-	sessions          *sessionTracker
 	heartbeatInterval time.Duration
-	foreignPingSeq    atomic.Int64
+
+	streamsMu   sync.Mutex
+	openStreams map[string]map[uint64]context.CancelFunc
+	nextStream  uint64
+	pingSeq     atomic.Int64
 }
 
 func newMCPTransportHandler(
@@ -271,40 +202,85 @@ func newMCPTransportHandler(
 	mcpServer *mcp.Server,
 	heartbeatInterval time.Duration,
 ) *mcpTransportHandler {
-	getServer := func(_ *http.Request) *mcp.Server {
-		return mcpServer
-	}
-
-	stateful := mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{
-		Stateless:                    false,
-		JSONResponse:                 true,
-		Logger:                       logger,
-		SessionTimeout:               cfg.MCP.SessionTimeout,
-		DisableLocalhostProtection:   cfg.MCP.DisableLocalhostProtection,
-		PropagateRequestCancellation: true,
-	})
-
-	stateless := mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{
-		Stateless:                    true,
-		JSONResponse:                 true,
-		Logger:                       logger,
-		DisableLocalhostProtection:   cfg.MCP.DisableLocalhostProtection,
-		PropagateRequestCancellation: true,
-	})
+	stateless := mcp.NewStreamableHTTPHandler(
+		func(_ *http.Request) *mcp.Server {
+			return mcpServer
+		},
+		&mcp.StreamableHTTPOptions{
+			Stateless:                    true,
+			JSONResponse:                 true,
+			Logger:                       logger,
+			DisableLocalhostProtection:   cfg.MCP.DisableLocalhostProtection,
+			PropagateRequestCancellation: true,
+		},
+	)
 
 	return &mcpTransportHandler{
 		cfg:               cfg,
-		mcpServer:         mcpServer,
-		statefulHandler:   stateful,
 		statelessHandler:  stateless,
-		sessions:          newSessionTracker(),
 		heartbeatInterval: heartbeatInterval,
+		openStreams:       make(map[string]map[uint64]context.CancelFunc),
 	}
+}
+
+func (h *mcpTransportHandler) registerOpenStream(sessionID string, cancel context.CancelFunc) uint64 {
+	h.streamsMu.Lock()
+	defer h.streamsMu.Unlock()
+	h.nextStream++
+	id := h.nextStream
+	bySession := h.openStreams[sessionID]
+	if bySession == nil {
+		bySession = make(map[uint64]context.CancelFunc)
+		h.openStreams[sessionID] = bySession
+	}
+	bySession[id] = cancel
+	return id
+}
+
+func (h *mcpTransportHandler) unregisterOpenStream(sessionID string, streamID uint64) {
+	h.streamsMu.Lock()
+	defer h.streamsMu.Unlock()
+	bySession, ok := h.openStreams[sessionID]
+	if !ok {
+		return
+	}
+	delete(bySession, streamID)
+	if len(bySession) == 0 {
+		delete(h.openStreams, sessionID)
+	}
+}
+
+func (h *mcpTransportHandler) closeOpenStreams(sessionID string) {
+	h.streamsMu.Lock()
+	bySession := h.openStreams[sessionID]
+	delete(h.openStreams, sessionID)
+	h.streamsMu.Unlock()
+
+	for _, cancel := range bySession {
+		cancel()
+	}
+}
+
+func (h *mcpTransportHandler) openStreamSessionCount() int {
+	h.streamsMu.Lock()
+	defer h.streamsMu.Unlock()
+	return len(h.openStreams)
 }
 
 func (h *mcpTransportHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !h.cfg.MCP.DisableLocalhostProtection && rejectLocalhostRebinding(w, r) {
 		return
+	}
+
+	// Modern protocol (>= 2026-07-28) has no GET/DELETE session endpoints;
+	// delegate non-POST requests directly to statelessHandler (405 + Allow: POST),
+	// and also let statelessHandler reject unsupported legacy protocol headers (400).
+	if r.Method != http.MethodPost {
+		pv := r.Header.Get(mcpProtocolVersionHeader)
+		if pv >= protocolVersionModern || (pv != "" && !slices.Contains(mcp.SupportedProtocolVersions(), pv)) {
+			h.statelessHandler.ServeHTTP(w, r)
+			return
+		}
 	}
 
 	switch r.Method {
@@ -315,7 +291,8 @@ func (h *mcpTransportHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	case http.MethodDelete:
 		h.serveDELETE(w, r)
 	default:
-		h.statefulHandler.ServeHTTP(w, r)
+		w.Header().Set("Allow", "GET, POST, DELETE")
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 	}
 }
 
@@ -349,102 +326,58 @@ func (h *mcpTransportHandler) servePOST(w http.ResponseWriter, r *http.Request) 
 		r.Body = io.NopCloser(bytes.NewReader(body))
 	}
 
-	// Route modern >= 2026-07-28 requests and server/discover to the stateless handler.
+	// Modern >= 2026-07-28 requests and server/discover run directly via statelessHandler.
 	if isModernOrDiscoverPayload(r.Header, body) {
 		h.statelessHandler.ServeHTTP(w, r)
 		return
 	}
 
 	sessionID := r.Header.Get(mcpSessionIDHeader)
-	if sessionID == "" {
-		// Initial handshake or un-sessioned legacy call: capture newly minted session IDs.
-		cw := &sessionCapturingWriter{
-			ResponseWriter: w,
-			onHeader: func(sid string) {
-				h.sessions.recordCreated(sid, time.Now())
-			},
-		}
-		h.statefulHandler.ServeHTTP(cw, r)
-		return
-	}
-
-	switch h.sessions.classify(sessionID, time.Now(), h.cfg.MCP.SessionTimeout) {
-	case sessionInvalid, sessionTerminated:
-		http.Error(w, "session not found", http.StatusNotFound)
-		return
-	case sessionLocalActive:
-		if findServerSession(h.mcpServer, sessionID) != nil {
-			h.statefulHandler.ServeHTTP(w, r)
+	if sessionID != "" {
+		if !isValidSessionIDFormat(sessionID) {
+			http.Error(w, "session not found", http.StatusNotFound)
 			return
 		}
-		// Fallback if internal session was closed while still within SessionTimeout.
-		h.serveForeignPOST(w, r, body)
-		return
-	case sessionForeignActive:
-		// Session was created on another replica behind a non-sticky load balancer.
-		h.serveForeignPOST(w, r, body)
+		r.Header.Del(mcpSessionIDHeader)
+		h.statelessHandler.ServeHTTP(w, r)
 		return
 	}
-}
 
-func (h *mcpTransportHandler) serveForeignPOST(w http.ResponseWriter, r *http.Request, body []byte) {
-	cloned := r.Clone(r.Context())
-	cloned.Header.Del(mcpSessionIDHeader)
-	cloned.Body = io.NopCloser(bytes.NewReader(body))
-	h.statelessHandler.ServeHTTP(w, cloned)
+	if isLegacyInitializePayload(body) {
+		iw := &initializeSessionHeaderWriter{
+			ResponseWriter: w,
+			sessionID:      generateSessionID(),
+		}
+		h.statelessHandler.ServeHTTP(iw, r)
+		return
+	}
+
+	h.statelessHandler.ServeHTTP(w, r)
 }
 
 func (h *mcpTransportHandler) serveGET(w http.ResponseWriter, r *http.Request) {
-	sessionID := r.Header.Get(mcpSessionIDHeader)
-	if sessionID == "" {
-		h.statefulHandler.ServeHTTP(w, r)
-		return
-	}
-
-	switch h.sessions.classify(sessionID, time.Now(), h.cfg.MCP.SessionTimeout) {
-	case sessionInvalid, sessionTerminated:
-		http.Error(w, "session not found", http.StatusNotFound)
-		return
-	case sessionLocalActive:
-		if sess := findServerSession(h.mcpServer, sessionID); sess != nil {
-			stopHeartbeat := h.startSessionHeartbeat(r.Context(), sess)
-			defer stopHeartbeat()
-			h.statefulHandler.ServeHTTP(w, r)
-			return
-		}
-		h.serveForeignGET(w, r)
-	case sessionForeignActive:
-		h.serveForeignGET(w, r)
-	}
-}
-
-func (h *mcpTransportHandler) startSessionHeartbeat(reqCtx context.Context, sess *mcp.ServerSession) func() {
-	if h.heartbeatInterval <= 0 {
-		return func() {}
-	}
-	hbCtx, cancel := context.WithCancel(reqCtx)
-	go func() {
-		ticker := time.NewTicker(h.heartbeatInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-hbCtx.Done():
-				return
-			case <-ticker.C:
-				pingCtx, pingCancel := context.WithTimeout(hbCtx, max(h.heartbeatInterval/2, 50*time.Millisecond))
-				_ = sess.Ping(pingCtx, nil)
-				pingCancel()
-			}
-		}
-	}()
-	return cancel
-}
-
-func (h *mcpTransportHandler) serveForeignGET(w http.ResponseWriter, r *http.Request) {
 	if !acceptsEventStream(r.Header.Values("Accept")) {
 		http.Error(w, "Accept must contain 'text/event-stream' for GET requests", http.StatusBadRequest)
 		return
 	}
+
+	sessionID := r.Header.Get(mcpSessionIDHeader)
+	if sessionID == "" {
+		http.Error(w, "Bad Request: GET requires an Mcp-Session-Id header", http.StatusBadRequest)
+		return
+	}
+	if !isValidSessionIDFormat(sessionID) {
+		http.Error(w, "session not found", http.StatusNotFound)
+		return
+	}
+
+	streamCtx, cancelStream := context.WithCancel(r.Context())
+	streamID := h.registerOpenStream(sessionID, cancelStream)
+	defer func() {
+		h.unregisterOpenStream(sessionID, streamID)
+		cancelStream()
+	}()
+
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Connection", "keep-alive")
@@ -454,7 +387,7 @@ func (h *mcpTransportHandler) serveForeignGET(w http.ResponseWriter, r *http.Req
 	_ = rc.Flush()
 
 	if h.heartbeatInterval <= 0 {
-		<-r.Context().Done()
+		<-streamCtx.Done()
 		return
 	}
 
@@ -462,10 +395,10 @@ func (h *mcpTransportHandler) serveForeignGET(w http.ResponseWriter, r *http.Req
 	defer ticker.Stop()
 	for {
 		select {
-		case <-r.Context().Done():
+		case <-streamCtx.Done():
 			return
 		case <-ticker.C:
-			id := h.foreignPingSeq.Add(1)
+			id := h.pingSeq.Add(1)
 			if _, err := fmt.Fprintf(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"ping\"}\n\n", id); err != nil {
 				return
 			}
@@ -477,23 +410,14 @@ func (h *mcpTransportHandler) serveForeignGET(w http.ResponseWriter, r *http.Req
 func (h *mcpTransportHandler) serveDELETE(w http.ResponseWriter, r *http.Request) {
 	sessionID := r.Header.Get(mcpSessionIDHeader)
 	if sessionID == "" {
-		h.statefulHandler.ServeHTTP(w, r)
+		http.Error(w, "Bad Request: DELETE requires an Mcp-Session-Id header", http.StatusBadRequest)
+		return
+	}
+	if !isValidSessionIDFormat(sessionID) {
+		http.Error(w, "session not found", http.StatusNotFound)
 		return
 	}
 
-	switch h.sessions.classify(sessionID, time.Now(), h.cfg.MCP.SessionTimeout) {
-	case sessionInvalid, sessionTerminated:
-		http.Error(w, "session not found", http.StatusNotFound)
-		return
-	case sessionLocalActive:
-		h.sessions.markTerminated(sessionID, time.Now())
-		if findServerSession(h.mcpServer, sessionID) != nil {
-			h.statefulHandler.ServeHTTP(w, r)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	case sessionForeignActive:
-		h.sessions.markTerminated(sessionID, time.Now())
-		w.WriteHeader(http.StatusNoContent)
-	}
+	h.closeOpenStreams(sessionID)
+	w.WriteHeader(http.StatusNoContent)
 }

@@ -33,7 +33,6 @@ The server is configured via environment variables:
 | `MINDER_INSECURE` | Allow insecure connections | `false` |
 | `MCP_PORT` | MCP HTTP server port | `8080` |
 | `MCP_ENDPOINT_PATH` | MCP endpoint path | `/mcp` |
-| `MCP_SESSION_TIMEOUT` | Idle timeout for stateful MCP HTTP sessions | `30m` |
 | `MCP_DISABLE_LOCALHOST_PROTECTION` | Disable loopback `Host` header DNS-rebinding check (e.g., for Docker/tunnels) | `false` |
 | `LOG_LEVEL` | logging level | `info` |
 

@@ -72,7 +72,6 @@ func newMCPServer(cfg *config.Config, logger *slog.Logger) *mcp.Server {
 		&mcp.ServerOptions{
 			Logger:       logger,
 			Capabilities: &mcp.ServerCapabilities{},
-			GetSessionID: generateSessionID,
 		},
 	)
 	mcpServer.AddReceivingMiddleware(middleware.MCPAuthMiddleware(cfg.Minder.AuthToken))

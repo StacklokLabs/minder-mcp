@@ -38,9 +38,8 @@ func TestHTTPHandlerRoutingAndCORS(t *testing.T) {
 			Port:      443,
 		},
 		MCP: config.MCPConfig{
-			Port:           8080,
-			EndpointPath:   "/custom-mcp",
-			SessionTimeout: config.DefaultSessionTimeout,
+			Port:         8080,
+			EndpointPath: "/custom-mcp",
 		},
 	}
 
@@ -135,7 +134,7 @@ func TestHTTPHandlerRoutingAndCORS(t *testing.T) {
 	assert.Contains(t, corsCheckResp.Header.Get("Access-Control-Expose-Headers"), "Mcp-Session-Id")
 }
 
-func TestHTTPHandlerSessionTimeout(t *testing.T) {
+func TestHTTPHandlerZeroRetainedStateOnClientChurn(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
@@ -147,9 +146,8 @@ func TestHTTPHandlerSessionTimeout(t *testing.T) {
 			Port:      443,
 		},
 		MCP: config.MCPConfig{
-			Port:           8080,
-			EndpointPath:   "/mcp",
-			SessionTimeout: 60 * time.Millisecond,
+			Port:         8080,
+			EndpointPath: "/mcp",
 		},
 	}
 
@@ -159,38 +157,64 @@ func TestHTTPHandlerSessionTimeout(t *testing.T) {
 	tl.Register(mcpServer)
 	resources.New(logger).Register(mcpServer)
 
-	srv := httptest.NewServer(newHTTPHandler(cfg, logger, mcpServer))
+	transportHandler := newMCPTransportHandler(cfg, logger, mcpServer, 40*time.Millisecond)
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", transportHandler)
+	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	// Initialize a stateful legacy 2025-11-25 session
-	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"timeout-client","version":"1.0"}}}`
-	initReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(initBody))
-	require.NoError(t, err)
-	initReq.Header.Set("Content-Type", "application/json")
-	initReq.Header.Set("Accept", "application/json, text/event-stream")
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"churn-client","version":"1.0"}}}`
+	listBody := `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`
 
-	initResp, err := srv.Client().Do(initReq)
-	require.NoError(t, err)
-	_ = initResp.Body.Close()
-	require.Equal(t, http.StatusOK, initResp.StatusCode)
-	sessionID := initResp.Header.Get("Mcp-Session-Id")
-	require.NotEmpty(t, sessionID)
+	// Simulate 30 clients initializing, calling tools/list, and disconnecting without DELETE
+	for range 30 {
+		initReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(initBody))
+		require.NoError(t, err)
+		initReq.Header.Set("Content-Type", "application/json")
+		initReq.Header.Set("Accept", "application/json, text/event-stream")
+		initResp, err := srv.Client().Do(initReq)
+		require.NoError(t, err)
+		_ = initResp.Body.Close()
+		require.Equal(t, http.StatusOK, initResp.StatusCode)
+		sessionID := initResp.Header.Get("Mcp-Session-Id")
+		require.NotEmpty(t, sessionID)
 
-	// Wait past the idle session timeout without sending any requests
-	time.Sleep(150 * time.Millisecond)
+		listReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(listBody))
+		require.NoError(t, err)
+		listReq.Header.Set("Content-Type", "application/json")
+		listReq.Header.Set("Accept", "application/json, text/event-stream")
+		listReq.Header.Set("Mcp-Session-Id", sessionID)
+		listResp, err := srv.Client().Do(listReq)
+		require.NoError(t, err)
+		_ = listResp.Body.Close()
+		require.Equal(t, http.StatusOK, listResp.StatusCode)
+	}
 
-	// Subsequent request using the expired session ID must return 404 Not Found
-	body := bytes.NewBufferString(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", body)
-	require.NoError(t, err)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
-	req.Header.Set("Mcp-Session-Id", sessionID)
+	// Simulate 10 standalone GET SSE streams opening and disconnecting without DELETE
+	for range 10 {
+		sid := generateSessionID()
+		getCtx, cancelGET := context.WithCancel(ctx)
+		getReq, err := http.NewRequestWithContext(getCtx, http.MethodGet, srv.URL+"/mcp", nil)
+		require.NoError(t, err)
+		getReq.Header.Set("Accept", "text/event-stream")
+		getReq.Header.Set("Mcp-Session-Id", sid)
+		getResp, err := srv.Client().Do(getReq)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, getResp.StatusCode)
+		cancelGET()
+		_ = getResp.Body.Close()
+	}
 
-	resp, err := srv.Client().Do(req)
-	require.NoError(t, err)
-	defer func() { _ = resp.Body.Close() }()
-	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+	// Wait briefly for server goroutines to unwind after client disconnects
+	require.Eventually(t, func() bool {
+		return transportHandler.openStreamSessionCount() == 0
+	}, time.Second, 10*time.Millisecond, "open GET stream map should be completely empty after disconnects")
+
+	activeServerSessions := 0
+	for range mcpServer.Sessions() {
+		activeServerSessions++
+	}
+	assert.Equal(t, 0, activeServerSessions, "mcp.Server should retain zero idle sessions after requests complete")
 }
 
 func TestHTTPHandlerLocalhostProtectionToggle(t *testing.T) {
@@ -273,9 +297,8 @@ func TestHTTPHandlerModernProtocol20260728(t *testing.T) {
 			Port:      443,
 		},
 		MCP: config.MCPConfig{
-			Port:           8080,
-			EndpointPath:   "/mcp",
-			SessionTimeout: config.DefaultSessionTimeout,
+			Port:         8080,
+			EndpointPath: "/mcp",
 		},
 	}
 
@@ -344,6 +367,18 @@ func TestHTTPHandlerModernProtocol20260728(t *testing.T) {
 	require.NoError(t, json.Unmarshal(toolsRaw, &toolsRPC))
 	assert.Nil(t, toolsRPC.Error)
 	assert.Len(t, toolsRPC.Result.Tools, 16)
+
+	// 3. Modern 2026-07-28 GET and DELETE must return 405 Method Not Allowed with Allow: POST
+	for _, method := range []string{http.MethodGet, http.MethodDelete} {
+		mReq, reqErr := http.NewRequestWithContext(ctx, method, srv.URL+"/mcp", nil)
+		require.NoError(t, reqErr)
+		mReq.Header.Set("MCP-Protocol-Version", "2026-07-28")
+		mResp, doErr := srv.Client().Do(mReq)
+		require.NoError(t, doErr)
+		_ = mResp.Body.Close()
+		assert.Equal(t, http.StatusMethodNotAllowed, mResp.StatusCode, "method %s with 2026-07-28", method)
+		assert.Equal(t, "POST", mResp.Header.Get("Allow"), "Allow header for method %s with 2026-07-28", method)
+	}
 }
 
 func TestHTTPHandlerMultiReplicaSessionContinuity(t *testing.T) {
@@ -358,9 +393,8 @@ func TestHTTPHandlerMultiReplicaSessionContinuity(t *testing.T) {
 			Port:      443,
 		},
 		MCP: config.MCPConfig{
-			Port:           8080,
-			EndpointPath:   "/mcp",
-			SessionTimeout: config.DefaultSessionTimeout,
+			Port:         8080,
+			EndpointPath: "/mcp",
 		},
 	}
 
@@ -395,64 +429,81 @@ func TestHTTPHandlerMultiReplicaSessionContinuity(t *testing.T) {
 	sessionID := initResp.Header.Get("Mcp-Session-Id")
 	require.True(t, strings.HasPrefix(sessionID, "mcp-session-"), "unexpected session ID format: %s", sessionID)
 
-	// Send tools/list with Replica A's session ID to Replica B
-	listBody := `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`
-	listReq, err := http.NewRequestWithContext(ctx, http.MethodPost, replicaB.URL+"/mcp", bytes.NewBufferString(listBody))
-	require.NoError(t, err)
-	listReq.Header.Set("Content-Type", "application/json")
-	listReq.Header.Set("Accept", "application/json, text/event-stream")
-	listReq.Header.Set("Mcp-Session-Id", sessionID)
+	callToolsList := func(srv *httptest.Server, sid string) int {
+		listBody := `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(listBody))
+		require.NoError(t, reqErr)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Mcp-Session-Id", sid)
 
-	listResp, err := replicaB.Client().Do(listReq)
-	require.NoError(t, err)
-	listRaw, err := io.ReadAll(listResp.Body)
-	_ = listResp.Body.Close()
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, listResp.StatusCode, "replicaB body: %s", string(listRaw))
-	assert.True(t, strings.HasPrefix(listResp.Header.Get("Content-Type"), "application/json"))
-
-	var listRPC struct {
-		Result struct {
-			Tools []map[string]any `json:"tools"`
-		} `json:"result"`
+		resp, doErr := srv.Client().Do(req)
+		require.NoError(t, doErr)
+		raw, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.NoError(t, readErr)
+		if resp.StatusCode == http.StatusOK {
+			assert.True(t, strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json"))
+			var listRPC struct {
+				Result struct {
+					Tools []map[string]any `json:"tools"`
+				} `json:"result"`
+			}
+			require.NoError(t, json.Unmarshal(raw, &listRPC))
+			assert.Len(t, listRPC.Result.Tools, 16)
+		}
+		return resp.StatusCode
 	}
-	require.NoError(t, json.Unmarshal(listRaw, &listRPC))
-	assert.Len(t, listRPC.Result.Tools, 16)
 
-	// Invalid format session ID must still be rejected with 404
-	badReq, err := http.NewRequestWithContext(ctx, http.MethodPost, replicaB.URL+"/mcp", bytes.NewBufferString(listBody))
-	require.NoError(t, err)
-	badReq.Header.Set("Content-Type", "application/json")
-	badReq.Header.Set("Accept", "application/json, text/event-stream")
-	badReq.Header.Set("Mcp-Session-Id", "not-a-valid-session-id")
-	badResp, err := replicaB.Client().Do(badReq)
-	require.NoError(t, err)
-	_ = badResp.Body.Close()
-	assert.Equal(t, http.StatusNotFound, badResp.StatusCode)
+	// Send four consecutive requests to Replica B, then switch back to Replica A
+	for range 4 {
+		assert.Equal(t, http.StatusOK, callToolsList(replicaB, sessionID))
+	}
+	assert.Equal(t, http.StatusOK, callToolsList(replicaA, sessionID), "switching back to Replica A must succeed")
 
-	// DELETE on Replica B terminates that session on Replica B and subsequent POST returns 404
-	delReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, replicaB.URL+"/mcp", nil)
+	// Invalid format session ID must be rejected consistently with 404 on both replicas
+	assert.Equal(t, http.StatusNotFound, callToolsList(replicaA, "not-a-valid-session-id"))
+	assert.Equal(t, http.StatusNotFound, callToolsList(replicaB, "not-a-valid-session-id"))
+
+	// Open a GET SSE stream on Replica A and verify DELETE closes it cleanly while
+	// keeping Replica A and Replica B consistent on stateless session ID handling
+	getReq, err := http.NewRequestWithContext(ctx, http.MethodGet, replicaA.URL+"/mcp", nil)
+	require.NoError(t, err)
+	getReq.Header.Set("Accept", "text/event-stream")
+	getReq.Header.Set("Mcp-Session-Id", sessionID)
+	getResp, err := replicaA.Client().Do(getReq)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, getResp.StatusCode)
+
+	streamClosed := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, getResp.Body)
+		_ = getResp.Body.Close()
+		close(streamClosed)
+	}()
+
+	delReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, replicaA.URL+"/mcp", nil)
 	require.NoError(t, err)
 	delReq.Header.Set("Mcp-Session-Id", sessionID)
-	delResp, err := replicaB.Client().Do(delReq)
+	delResp, err := replicaA.Client().Do(delReq)
 	require.NoError(t, err)
 	_ = delResp.Body.Close()
 	assert.Equal(t, http.StatusNoContent, delResp.StatusCode)
 
-	afterDelReq, err := http.NewRequestWithContext(ctx, http.MethodPost, replicaB.URL+"/mcp", bytes.NewBufferString(listBody))
-	require.NoError(t, err)
-	afterDelReq.Header.Set("Content-Type", "application/json")
-	afterDelReq.Header.Set("Accept", "application/json, text/event-stream")
-	afterDelReq.Header.Set("Mcp-Session-Id", sessionID)
-	afterDelResp, err := replicaB.Client().Do(afterDelReq)
-	require.NoError(t, err)
-	_ = afterDelResp.Body.Close()
-	assert.Equal(t, http.StatusNotFound, afterDelResp.StatusCode)
+	select {
+	case <-streamClosed:
+	case <-time.After(time.Second):
+		t.Fatal("expected DELETE to close active GET SSE stream")
+	}
+
+	assert.Equal(t, callToolsList(replicaA, sessionID), callToolsList(replicaB, sessionID),
+		"Replica A and Replica B must behave identically after DELETE")
 }
 
 type blockingHealthServer struct {
 	minderv1.UnimplementedHealthServiceServer
 	entered   chan struct{}
+	release   chan struct{}
 	cancelled chan struct{}
 }
 
@@ -461,12 +512,16 @@ func (b *blockingHealthServer) CheckHealth(ctx context.Context, _ *minderv1.Chec
 	case b.entered <- struct{}{}:
 	default:
 	}
-	<-ctx.Done()
 	select {
-	case b.cancelled <- struct{}{}:
-	default:
+	case <-b.release:
+		return &minderv1.CheckHealthResponse{Status: "OK"}, nil
+	case <-ctx.Done():
+		select {
+		case b.cancelled <- struct{}{}:
+		default:
+		}
+		return nil, ctx.Err()
 	}
-	return nil, ctx.Err()
 }
 
 func TestHTTPHandlerClientDisconnectCancelsGRPC(t *testing.T) {
@@ -481,6 +536,7 @@ func TestHTTPHandlerClientDisconnectCancelsGRPC(t *testing.T) {
 
 	healthSrv := &blockingHealthServer{
 		entered:   make(chan struct{}, 1),
+		release:   make(chan struct{}),
 		cancelled: make(chan struct{}, 1),
 	}
 	grpcSrv := grpc.NewServer()
@@ -503,9 +559,8 @@ func TestHTTPHandlerClientDisconnectCancelsGRPC(t *testing.T) {
 			Insecure:  true,
 		},
 		MCP: config.MCPConfig{
-			Port:           8080,
-			EndpointPath:   "/mcp",
-			SessionTimeout: config.DefaultSessionTimeout,
+			Port:         8080,
+			EndpointPath: "/mcp",
 		},
 	}
 
@@ -577,9 +632,8 @@ func TestHTTPHandlerGETStreamHeartbeat(t *testing.T) {
 			Port:      443,
 		},
 		MCP: config.MCPConfig{
-			Port:           8080,
-			EndpointPath:   "/mcp",
-			SessionTimeout: config.DefaultSessionTimeout,
+			Port:         8080,
+			EndpointPath: "/mcp",
 		},
 	}
 
@@ -636,4 +690,108 @@ func TestHTTPHandlerGETStreamHeartbeat(t *testing.T) {
 	}
 	assert.True(t, sawOKComment, "expected initial ': ok' SSE comment")
 	assert.GreaterOrEqual(t, pingCount, 2, "expected periodic ping heartbeats on open GET SSE stream")
+}
+
+func TestHTTPHandlerConcurrentCallDuringSlowMinderRPC(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = lis.Close() }()
+
+	healthSrv := &blockingHealthServer{
+		entered:   make(chan struct{}, 1),
+		release:   make(chan struct{}),
+		cancelled: make(chan struct{}, 1),
+	}
+	grpcSrv := grpc.NewServer()
+	minderv1.RegisterHealthServiceServer(grpcSrv, healthSrv)
+	go func() { _ = grpcSrv.Serve(lis) }()
+	defer grpcSrv.Stop()
+
+	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub": "concurrent-test",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	signedTok, err := tok.SignedString([]byte("secret"))
+	require.NoError(t, err)
+
+	cfg := &config.Config{
+		Minder: config.MinderConfig{
+			AuthToken: signedTok,
+			Host:      "127.0.0.1",
+			Port:      lis.Addr().(*net.TCPAddr).Port,
+			Insecure:  true,
+		},
+		MCP: config.MCPConfig{
+			Port:         8080,
+			EndpointPath: "/mcp",
+		},
+	}
+
+	mcpServer := newMCPServer(cfg, logger)
+	tl := tools.New(cfg, logger)
+	defer tl.Close()
+	tl.Register(mcpServer)
+	resources.New(logger).Register(mcpServer)
+
+	srv := httptest.NewServer(newHTTPHandler(cfg, logger, mcpServer))
+	defer srv.Close()
+
+	// Initialize session
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"concurrent-client","version":"1.0"}}}`
+	initReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(initBody))
+	require.NoError(t, err)
+	initReq.Header.Set("Content-Type", "application/json")
+	initReq.Header.Set("Accept", "application/json, text/event-stream")
+	initResp, err := srv.Client().Do(initReq)
+	require.NoError(t, err)
+	_ = initResp.Body.Close()
+	sessionID := initResp.Header.Get("Mcp-Session-Id")
+	require.NotEmpty(t, sessionID)
+
+	// Start slow tools/call that blocks in Minder CheckHealth
+	callDone := make(chan struct{})
+	go func() {
+		defer close(callDone)
+		callBody := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"minder_list_projects","arguments":{}}}`
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(callBody))
+		if reqErr != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Mcp-Session-Id", sessionID)
+		resp, doErr := srv.Client().Do(req)
+		if doErr == nil && resp != nil {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	select {
+	case <-healthSrv.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for CheckHealth to start")
+	}
+
+	// While the Minder RPC is still running, a concurrent tools/list on the same session must succeed
+	listBody := `{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}`
+	listReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(listBody))
+	require.NoError(t, err)
+	listReq.Header.Set("Content-Type", "application/json")
+	listReq.Header.Set("Accept", "application/json, text/event-stream")
+	listReq.Header.Set("Mcp-Session-Id", sessionID)
+
+	listResp, err := srv.Client().Do(listReq)
+	require.NoError(t, err)
+	listRaw, err := io.ReadAll(listResp.Body)
+	_ = listResp.Body.Close()
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, listResp.StatusCode, "concurrent tools/list body: %s", string(listRaw))
+
+	close(healthSrv.release)
+	<-callDone
 }
