@@ -1550,3 +1550,422 @@ func TestHTTPHandlerLegacyBatchPerCallCancellationIsolation(t *testing.T) {
 		}
 	}
 }
+
+func TestHTTPHandlerMixedBatchValidationBeforeCancellation(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = lis.Close() }()
+
+	healthSrv := &blockingHealthServer{
+		entered:   make(chan struct{}, 1),
+		release:   make(chan struct{}),
+		cancelled: make(chan struct{}, 1),
+	}
+	grpcSrv := grpc.NewServer()
+	minderv1.RegisterHealthServiceServer(grpcSrv, healthSrv)
+	go func() { _ = grpcSrv.Serve(lis) }()
+	defer grpcSrv.Stop()
+
+	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub": "mixed-batch-test",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	signedTok, err := tok.SignedString([]byte("secret"))
+	require.NoError(t, err)
+
+	cfg := &config.Config{
+		Minder: config.MinderConfig{
+			AuthToken: signedTok,
+			Host:      "127.0.0.1",
+			Port:      lis.Addr().(*net.TCPAddr).Port,
+			Insecure:  true,
+		},
+		MCP: config.MCPConfig{
+			Port:         8080,
+			EndpointPath: "/mcp",
+		},
+	}
+
+	mcpServer := newMCPServer(cfg, logger)
+	tl := tools.New(cfg, logger)
+	defer tl.Close()
+	tl.Register(mcpServer)
+	resources.New(logger).Register(mcpServer)
+
+	transportHandler := newMCPTransportHandler(cfg, logger, mcpServer, defaultHeartbeatInterval)
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", transportHandler)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Initialize 2025-03-26 session
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"mixed-batch","version":"1.0"}}}`
+	initReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(initBody))
+	require.NoError(t, err)
+	initReq.Header.Set("Content-Type", "application/json")
+	initReq.Header.Set("Accept", "application/json, text/event-stream")
+	initResp, err := srv.Client().Do(initReq)
+	require.NoError(t, err)
+	_ = initResp.Body.Close()
+	sessionID := initResp.Header.Get("Mcp-Session-Id")
+	require.NotEmpty(t, sessionID)
+
+	// Start blocked call id=1
+	callDone := make(chan struct{})
+	go func() {
+		defer close(callDone)
+		callBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"minder_list_projects","arguments":{}}}`
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(callBody))
+		if reqErr != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("MCP-Protocol-Version", "2025-03-26")
+		req.Header.Set("Mcp-Session-Id", sessionID)
+		resp, doErr := srv.Client().Do(req)
+		if doErr == nil && resp != nil {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	select {
+	case <-healthSrv.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for call id=1 to enter Minder")
+	}
+
+	// Invalid batches mixing notifications/cancelled with any malformed item or disallowed
+	// protocol version must be rejected with 400 and MUST NOT cancel call id=1
+	invalidBatches := []struct {
+		name            string
+		protocolVersion string
+		payload         string
+	}{
+		{
+			name:            "unknown method sibling",
+			protocolVersion: "2025-03-26",
+			payload:         `[{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}},{"jsonrpc":"2.0","id":2,"method":"nonexistent/method"}]`,
+		},
+		{
+			name:            "missing required params on tools/call sibling",
+			protocolVersion: "2025-03-26",
+			payload:         `[{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}},{"jsonrpc":"2.0","id":2,"method":"tools/call"}]`,
+		},
+		{
+			name:            "non-object batch element",
+			protocolVersion: "2025-03-26",
+			payload:         `[{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}},123]`,
+		},
+		{
+			name:            "batching disallowed in 2025-11-25",
+			protocolVersion: "2025-11-25",
+			payload:         `[{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}},{"jsonrpc":"2.0","id":2,"method":"tools/list"}]`,
+		},
+	}
+
+	for _, ib := range invalidBatches {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(ib.payload))
+		require.NoError(t, reqErr)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("MCP-Protocol-Version", ib.protocolVersion)
+		req.Header.Set("Mcp-Session-Id", sessionID)
+
+		resp, doErr := srv.Client().Do(req)
+		require.NoError(t, doErr)
+		_ = resp.Body.Close()
+		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "case %s should return 400", ib.name)
+
+		select {
+		case <-healthSrv.cancelled:
+			t.Fatalf("invalid batch (%s) must not cancel in-flight call id=1", ib.name)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+
+	// A valid 2025-03-26 mixed batch (notifications/cancelled for id=1 + valid tools/list id=2)
+	// must cancel id=1 and return the batch response for id=2
+	validMixedBatch := `[{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}},{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}]`
+	validReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(validMixedBatch))
+	require.NoError(t, err)
+	validReq.Header.Set("Content-Type", "application/json")
+	validReq.Header.Set("Accept", "application/json, text/event-stream")
+	validReq.Header.Set("MCP-Protocol-Version", "2025-03-26")
+	validReq.Header.Set("Mcp-Session-Id", sessionID)
+
+	validResp, err := srv.Client().Do(validReq)
+	require.NoError(t, err)
+	validRaw, err := io.ReadAll(validResp.Body)
+	_ = validResp.Body.Close()
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, validResp.StatusCode, "valid mixed batch body: %s", string(validRaw))
+
+	select {
+	case <-healthSrv.cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("valid mixed batch did not cancel call id=1")
+	}
+
+	<-callDone
+	assert.Equal(t, 0, transportHandler.activeCallCount())
+}
+
+func TestHTTPHandlerExact4MiBClientBodyLimit(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := &config.Config{
+		Minder: config.MinderConfig{
+			AuthToken: "test-token",
+			Host:      "localhost",
+			Port:      443,
+		},
+		MCP: config.MCPConfig{
+			Port:         8080,
+			EndpointPath: "/mcp",
+		},
+	}
+
+	mcpServer := newMCPServer(cfg, logger)
+	tl := tools.New(cfg, logger)
+	defer tl.Close()
+	tl.Register(mcpServer)
+	resources.New(logger).Register(mcpServer)
+
+	srv := httptest.NewServer(newHTTPHandler(cfg, logger, mcpServer))
+	defer srv.Close()
+
+	// Initialize legacy session
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"4mib-client","version":"1.0"}}}`
+	initReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(initBody))
+	require.NoError(t, err)
+	initReq.Header.Set("Content-Type", "application/json")
+	initReq.Header.Set("Accept", "application/json, text/event-stream")
+	initResp, err := srv.Client().Do(initReq)
+	require.NoError(t, err)
+	_ = initResp.Body.Close()
+	sessionID := initResp.Header.Get("Mcp-Session-Id")
+	require.NotEmpty(t, sessionID)
+
+	// Construct a zero-whitespace JSON body of EXACTLY 4 MiB (mcp.DefaultMaxRequestBodyBytes).
+	// After internal _meta injection, the rewritten body exceeds 4 MiB, yet must still succeed!
+	prefix := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"minder_show_dashboard","arguments":{},"_meta":{"pad":"`
+	suffix := `"}}}`
+	padLen := int(mcp.DefaultMaxRequestBodyBytes) - len(prefix) - len(suffix)
+	require.Positive(t, padLen)
+	exact4MiBBody := prefix + strings.Repeat("a", padLen) + suffix
+	require.Equal(t, int(mcp.DefaultMaxRequestBodyBytes), len(exact4MiBBody))
+
+	okReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", strings.NewReader(exact4MiBBody))
+	require.NoError(t, err)
+	okReq.Header.Set("Content-Type", "application/json")
+	okReq.Header.Set("Accept", "application/json, text/event-stream")
+	okReq.Header.Set("Mcp-Session-Id", sessionID)
+
+	okResp, err := srv.Client().Do(okReq)
+	require.NoError(t, err)
+	okRaw, err := io.ReadAll(okResp.Body)
+	_ = okResp.Body.Close()
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, okResp.StatusCode, "exact 4 MiB body failed: %s", string(okRaw))
+
+	// A client body of 4 MiB + 1 byte must be rejected with 413 Request Entity Too Large
+	overLimitBody := prefix + strings.Repeat("a", padLen+1) + suffix
+	require.Equal(t, int(mcp.DefaultMaxRequestBodyBytes)+1, len(overLimitBody))
+
+	overReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", strings.NewReader(overLimitBody))
+	require.NoError(t, err)
+	overReq.Header.Set("Content-Type", "application/json")
+	overReq.Header.Set("Accept", "application/json, text/event-stream")
+	overReq.Header.Set("Mcp-Session-Id", sessionID)
+
+	overResp, err := srv.Client().Do(overReq)
+	require.NoError(t, err)
+	_ = overResp.Body.Close()
+	assert.Equal(t, http.StatusRequestEntityTooLarge, overResp.StatusCode)
+}
+
+func TestHTTPHandlerDuplicateInFlightRequestIDRejected(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = lis.Close() }()
+
+	healthSrv := &blockingHealthServer{
+		entered:   make(chan struct{}, 1),
+		release:   make(chan struct{}),
+		cancelled: make(chan struct{}, 1),
+	}
+	grpcSrv := grpc.NewServer()
+	minderv1.RegisterHealthServiceServer(grpcSrv, healthSrv)
+	go func() { _ = grpcSrv.Serve(lis) }()
+	defer grpcSrv.Stop()
+
+	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub": "dup-id-test",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	signedTok, err := tok.SignedString([]byte("secret"))
+	require.NoError(t, err)
+
+	cfg := &config.Config{
+		Minder: config.MinderConfig{
+			AuthToken: signedTok,
+			Host:      "127.0.0.1",
+			Port:      lis.Addr().(*net.TCPAddr).Port,
+			Insecure:  true,
+		},
+		MCP: config.MCPConfig{
+			Port:         8080,
+			EndpointPath: "/mcp",
+		},
+	}
+
+	mcpServer := newMCPServer(cfg, logger)
+	tl := tools.New(cfg, logger)
+	defer tl.Close()
+	tl.Register(mcpServer)
+	resources.New(logger).Register(mcpServer)
+
+	transportHandler := newMCPTransportHandler(cfg, logger, mcpServer, defaultHeartbeatInterval)
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", transportHandler)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	initSession := func() string {
+		initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"dup-client","version":"1.0"}}}`
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(initBody))
+		require.NoError(t, reqErr)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		resp, doErr := srv.Client().Do(req)
+		require.NoError(t, doErr)
+		_ = resp.Body.Close()
+		sid := resp.Header.Get("Mcp-Session-Id")
+		require.NotEmpty(t, sid)
+		return sid
+	}
+
+	sessionA := initSession()
+	sessionB := initSession()
+
+	// Start blocked call id=7 on sessionA
+	firstCallDone := make(chan int, 1)
+	go func() {
+		callBody := `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"minder_list_projects","arguments":{}}}`
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(callBody))
+		if reqErr != nil {
+			firstCallDone <- 0
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Mcp-Session-Id", sessionA)
+		resp, doErr := srv.Client().Do(req)
+		if doErr != nil || resp == nil {
+			firstCallDone <- 0
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		firstCallDone <- resp.StatusCode
+	}()
+
+	select {
+	case <-healthSrv.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first id=7 call to enter Minder")
+	}
+
+	// 1. Duplicate in-flight id=7 on sessionA must be rejected with HTTP 400 / -32600
+	dupBody := `{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}`
+	dupReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(dupBody))
+	require.NoError(t, err)
+	dupReq.Header.Set("Content-Type", "application/json")
+	dupReq.Header.Set("Accept", "application/json, text/event-stream")
+	dupReq.Header.Set("Mcp-Session-Id", sessionA)
+	dupResp, err := srv.Client().Do(dupReq)
+	require.NoError(t, err)
+	dupRaw, err := io.ReadAll(dupResp.Body)
+	_ = dupResp.Body.Close()
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusBadRequest, dupResp.StatusCode)
+
+	var dupRPC struct {
+		ID    int `json:"id"`
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(dupRaw, &dupRPC))
+	assert.Equal(t, 7, dupRPC.ID)
+	require.NotNil(t, dupRPC.Error)
+	assert.Equal(t, -32600, dupRPC.Error.Code)
+	assert.Contains(t, dupRPC.Error.Message, "duplicate in-flight request ID")
+
+	// 2. Batch [id:99, id:7] on sessionA must fail atomically without leaving id:99 registered
+	atomicBatch := `[{"jsonrpc":"2.0","id":99,"method":"tools/list","params":{}},{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}]`
+	batchReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(atomicBatch))
+	require.NoError(t, err)
+	batchReq.Header.Set("Content-Type", "application/json")
+	batchReq.Header.Set("Accept", "application/json, text/event-stream")
+	batchReq.Header.Set("MCP-Protocol-Version", "2025-03-26")
+	batchReq.Header.Set("Mcp-Session-Id", sessionA)
+	batchResp, err := srv.Client().Do(batchReq)
+	require.NoError(t, err)
+	_ = batchResp.Body.Close()
+	assert.Equal(t, http.StatusBadRequest, batchResp.StatusCode)
+	assert.Equal(t, 1, transportHandler.activeCallCount(), "only original id=7 should remain registered")
+
+	// Intra-batch duplicate [id:88, id:88] must also be rejected with 400
+	intraDupBatch := `[{"jsonrpc":"2.0","id":88,"method":"tools/list","params":{}},{"jsonrpc":"2.0","id":88,"method":"tools/list","params":{}}]`
+	intraReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(intraDupBatch))
+	require.NoError(t, err)
+	intraReq.Header.Set("Content-Type", "application/json")
+	intraReq.Header.Set("Accept", "application/json, text/event-stream")
+	intraReq.Header.Set("MCP-Protocol-Version", "2025-03-26")
+	intraReq.Header.Set("Mcp-Session-Id", sessionA)
+	intraResp, err := srv.Client().Do(intraReq)
+	require.NoError(t, err)
+	_ = intraResp.Body.Close()
+	assert.Equal(t, http.StatusBadRequest, intraResp.StatusCode)
+
+	// 3. Same id=7 on a DIFFERENT session (sessionB) must succeed concurrently
+	otherSessReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(dupBody))
+	require.NoError(t, err)
+	otherSessReq.Header.Set("Content-Type", "application/json")
+	otherSessReq.Header.Set("Accept", "application/json, text/event-stream")
+	otherSessReq.Header.Set("Mcp-Session-Id", sessionB)
+	otherSessResp, err := srv.Client().Do(otherSessReq)
+	require.NoError(t, err)
+	_ = otherSessResp.Body.Close()
+	assert.Equal(t, http.StatusOK, otherSessResp.StatusCode)
+
+	// 4. Release first id=7 call on sessionA; once completed, reusing id=7 on sessionA must succeed
+	close(healthSrv.release)
+	assert.Equal(t, http.StatusOK, <-firstCallDone)
+	assert.Equal(t, 0, transportHandler.activeCallCount())
+
+	reuseReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(dupBody))
+	require.NoError(t, err)
+	reuseReq.Header.Set("Content-Type", "application/json")
+	reuseReq.Header.Set("Accept", "application/json, text/event-stream")
+	reuseReq.Header.Set("Mcp-Session-Id", sessionA)
+	reuseResp, err := srv.Client().Do(reuseReq)
+	require.NoError(t, err)
+	_ = reuseResp.Body.Close()
+	assert.Equal(t, http.StatusOK, reuseResp.StatusCode)
+}
