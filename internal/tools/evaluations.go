@@ -4,16 +4,31 @@ import (
 	"context"
 	"time"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	minderv1 "github.com/mindersec/minder/pkg/api/protobuf/go/minder/v1"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+type listEvaluationHistoryInput struct {
+	ProjectID         string  `json:"project_id,omitempty"`
+	ProfileName       string  `json:"profile_name,omitempty"`
+	EntityType        string  `json:"entity_type,omitempty"`
+	EntityName        string  `json:"entity_name,omitempty"`
+	EvaluationStatus  string  `json:"evaluation_status,omitempty"`
+	RemediationStatus string  `json:"remediation_status,omitempty"`
+	AlertStatus       string  `json:"alert_status,omitempty"`
+	From              string  `json:"from,omitempty"`
+	To                string  `json:"to,omitempty"`
+	Cursor            string  `json:"cursor,omitempty"`
+	PageSize          float64 `json:"page_size,omitempty"`
+	LabelFilter       *string `json:"label_filter,omitempty"`
+}
+
 //nolint:gocyclo // complexity is inherent to the number of supported filter parameters
-func (t *Tools) listEvaluationHistory(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func (t *Tools) listEvaluationHistory(ctx context.Context, input listEvaluationHistoryInput) (*mcp.CallToolResult, error) {
 	client, err := t.getClient(ctx)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return newToolResultError(err.Error()), nil
 	}
 	defer func() { _ = client.Close() }()
 
@@ -21,18 +36,21 @@ func (t *Tools) listEvaluationHistory(ctx context.Context, req mcp.CallToolReque
 		return errResult, nil
 	}
 
-	projectID := req.GetString(paramProjectID, "")
-	profileName := req.GetString("profile_name", "")
-	entityType := req.GetString("entity_type", "")
-	entityName := req.GetString("entity_name", "")
-	evalStatus := req.GetString("evaluation_status", "")
-	remediationStatus := req.GetString("remediation_status", "")
-	alertStatus := req.GetString("alert_status", "")
-	fromStr := req.GetString("from", "")
-	toStr := req.GetString("to", "")
-	cursor := req.GetString(paramCursor, "")
-	pageSize := req.GetInt("page_size", 0)
-	labelFilter := req.GetString("label_filter", "*") // Default to "*" to include all profiles
+	projectID := input.ProjectID
+	profileName := input.ProfileName
+	entityType := input.EntityType
+	entityName := input.EntityName
+	evalStatus := input.EvaluationStatus
+	remediationStatus := input.RemediationStatus
+	alertStatus := input.AlertStatus
+	fromStr := input.From
+	toStr := input.To
+	cursor := input.Cursor
+	pageSize := int(input.PageSize)
+	labelFilter := "*" // Default to "*" to include all profiles
+	if input.LabelFilter != nil {
+		labelFilter = *input.LabelFilter
+	}
 
 	// Parse time filters once
 	var fromTime, toTime *timestamppb.Timestamp
@@ -104,7 +122,7 @@ func (t *Tools) listEvaluationHistory(ctx context.Context, req mcp.CallToolReque
 			return resp.Data, nil
 		})
 	if err != nil {
-		return mcp.NewToolResultError(MapGRPCError(err)), nil
+		return newToolResultError(MapGRPCError(err)), nil
 	}
 
 	// Build response (pagination info not reliable when aggregating multiple projects)

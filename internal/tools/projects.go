@@ -3,14 +3,18 @@ package tools
 import (
 	"context"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	minderv1 "github.com/mindersec/minder/pkg/api/protobuf/go/minder/v1"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func (t *Tools) listProjects(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+type listProjectsInput struct {
+	ProjectID string `json:"project_id,omitempty"`
+}
+
+func (t *Tools) listProjects(ctx context.Context, input listProjectsInput) (*mcp.CallToolResult, error) {
 	client, err := t.getClient(ctx)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return newToolResultError(err.Error()), nil
 	}
 	defer func() { _ = client.Close() }()
 
@@ -18,7 +22,7 @@ func (t *Tools) listProjects(ctx context.Context, req mcp.CallToolRequest) (*mcp
 		return errResult, nil
 	}
 
-	projectID := req.GetString(paramProjectID, "")
+	projectID := input.ProjectID
 
 	var projects any
 	if projectID != "" {
@@ -29,14 +33,14 @@ func (t *Tools) listProjects(ctx context.Context, req mcp.CallToolRequest) (*mcp
 			},
 		})
 		if err != nil {
-			return mcp.NewToolResultError(MapGRPCError(err)), nil
+			return newToolResultError(MapGRPCError(err)), nil
 		}
 		projects = resp.Projects
 	} else {
 		// List all accessible projects
 		resp, err := client.Projects().ListProjects(ctx, &minderv1.ListProjectsRequest{})
 		if err != nil {
-			return mcp.NewToolResultError(MapGRPCError(err)), nil
+			return newToolResultError(MapGRPCError(err)), nil
 		}
 		projects = resp.Projects
 	}

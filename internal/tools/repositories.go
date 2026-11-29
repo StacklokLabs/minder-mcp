@@ -3,14 +3,29 @@ package tools
 import (
 	"context"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	minderv1 "github.com/mindersec/minder/pkg/api/protobuf/go/minder/v1"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func (t *Tools) listRepositories(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+type listRepositoriesInput struct {
+	ProjectID string  `json:"project_id,omitempty"`
+	Provider  string  `json:"provider,omitempty"`
+	Cursor    string  `json:"cursor,omitempty"`
+	Limit     float64 `json:"limit,omitempty"`
+}
+
+type getRepositoryInput struct {
+	RepositoryID string `json:"repository_id,omitempty"`
+	Owner        string `json:"owner,omitempty"`
+	Name         string `json:"name,omitempty"`
+	ProjectID    string `json:"project_id,omitempty"`
+	Provider     string `json:"provider,omitempty"`
+}
+
+func (t *Tools) listRepositories(ctx context.Context, input listRepositoriesInput) (*mcp.CallToolResult, error) {
 	client, err := t.getClient(ctx)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return newToolResultError(err.Error()), nil
 	}
 	defer func() { _ = client.Close() }()
 
@@ -18,10 +33,10 @@ func (t *Tools) listRepositories(ctx context.Context, req mcp.CallToolRequest) (
 		return errResult, nil
 	}
 
-	projectID := req.GetString(paramProjectID, "")
-	provider := req.GetString(paramProvider, "")
-	cursor := req.GetString(paramCursor, "")
-	limit := req.GetInt(paramLimit, 0)
+	projectID := input.ProjectID
+	provider := input.Provider
+	cursor := input.Cursor
+	limit := int(input.Limit)
 
 	// Single project mode - preserves pagination
 	if projectID != "" {
@@ -42,7 +57,7 @@ func (t *Tools) listRepositories(ctx context.Context, req mcp.CallToolRequest) (
 
 		resp, err := client.Repositories().ListRepositories(ctx, reqProto)
 		if err != nil {
-			return mcp.NewToolResultError(MapGRPCError(err)), nil
+			return newToolResultError(MapGRPCError(err)), nil
 		}
 
 		result := map[string]any{
@@ -76,7 +91,7 @@ func (t *Tools) listRepositories(ctx context.Context, req mcp.CallToolRequest) (
 			return resp.Results, nil
 		})
 	if err != nil {
-		return mcp.NewToolResultError(MapGRPCError(err)), nil
+		return newToolResultError(MapGRPCError(err)), nil
 	}
 
 	result := map[string]any{
@@ -87,24 +102,24 @@ func (t *Tools) listRepositories(ctx context.Context, req mcp.CallToolRequest) (
 	return marshalResult(result)
 }
 
-func (t *Tools) getRepository(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	repoID := req.GetString("repository_id", "")
-	owner := req.GetString("owner", "")
-	name := req.GetString(paramName, "")
-	projectID := req.GetString(paramProjectID, "")
-	provider := req.GetString(paramProvider, "")
+func (t *Tools) getRepository(ctx context.Context, input getRepositoryInput) (*mcp.CallToolResult, error) {
+	repoID := input.RepositoryID
+	owner := input.Owner
+	name := input.Name
+	projectID := input.ProjectID
+	provider := input.Provider
 
 	// Validate parameters
 	if errMsg := ValidateRepositoryLookupParams(repoID, owner, name, map[string]string{
 		paramProjectID: projectID,
 		paramProvider:  provider,
 	}); errMsg != "" {
-		return mcp.NewToolResultError(errMsg), nil
+		return newToolResultError(errMsg), nil
 	}
 
 	client, err := t.getClient(ctx)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return newToolResultError(err.Error()), nil
 	}
 	defer func() { _ = client.Close() }()
 
@@ -120,7 +135,7 @@ func (t *Tools) getRepository(ctx context.Context, req mcp.CallToolRequest) (*mc
 			RepositoryId: repoID,
 		})
 		if err != nil {
-			return mcp.NewToolResultError(MapGRPCError(err)), nil
+			return newToolResultError(MapGRPCError(err)), nil
 		}
 		repository = resp.Repository
 	} else {
@@ -145,7 +160,7 @@ func (t *Tools) getRepository(ctx context.Context, req mcp.CallToolRequest) (*mc
 				return resp.Repository, nil
 			})
 		if err != nil {
-			return mcp.NewToolResultError(MapGRPCError(err)), nil
+			return newToolResultError(MapGRPCError(err)), nil
 		}
 	}
 

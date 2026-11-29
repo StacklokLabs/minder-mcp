@@ -4,12 +4,27 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	minderv1 "github.com/mindersec/minder/pkg/api/protobuf/go/minder/v1"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+func newToolResultError(msg string) *mcp.CallToolResult {
+	res := &mcp.CallToolResult{}
+	res.SetError(errors.New(msg))
+	return res
+}
+
+func newToolResultText(text string) *mcp.CallToolResult {
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{
+			&mcp.TextContent{Text: text},
+		},
+	}
+}
 
 // marshalResult converts a value to pretty-printed JSON and returns it as an MCP tool result.
 // On marshal failure, returns an error result (not a Go error).
@@ -18,9 +33,9 @@ import (
 func marshalResult(v any) (*mcp.CallToolResult, error) {
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
-		return mcp.NewToolResultError("failed to marshal response: " + err.Error()), nil
+		return newToolResultError("failed to marshal response: " + err.Error()), nil
 	}
-	return mcp.NewToolResultText(string(data)), nil
+	return newToolResultText(string(data)), nil
 }
 
 // MapGRPCError converts a gRPC error to a user-friendly error message.
@@ -83,19 +98,19 @@ func checkHealth(ctx context.Context, client MinderClient) *mcp.CallToolResult {
 	if err != nil {
 		st, ok := status.FromError(err)
 		if ok && st.Code() == codes.Unavailable {
-			return mcp.NewToolResultError("Minder server is unavailable. Please check if the server is running and accessible.")
+			return newToolResultError("Minder server is unavailable. Please check if the server is running and accessible.")
 		}
 		// For other connection errors (deadline exceeded, etc.), provide a clear message
 		if ok && (st.Code() == codes.DeadlineExceeded || st.Code() == codes.Canceled) {
-			return mcp.NewToolResultError("Unable to reach Minder server: " + MapGRPCError(err))
+			return newToolResultError("Unable to reach Minder server: " + MapGRPCError(err))
 		}
 		// For non-gRPC errors (like connection refused), provide a generic message
 		if !ok {
-			return mcp.NewToolResultError("Unable to connect to Minder server: " + err.Error())
+			return newToolResultError("Unable to connect to Minder server: " + err.Error())
 		}
 		// For other gRPC errors during health check, the server might be having issues
 		if st.Code() == codes.Internal {
-			return mcp.NewToolResultError("Minder server health check failed: the server may be experiencing issues")
+			return newToolResultError("Minder server health check failed: the server may be experiencing issues")
 		}
 	}
 	return nil

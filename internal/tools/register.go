@@ -2,12 +2,13 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"time"
 
-	"github.com/mark3labs/mcp-go/mcp"
-	"github.com/mark3labs/mcp-go/server"
+	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/stacklok/minder-mcp/internal/config"
 	"github.com/stacklok/minder-mcp/internal/middleware"
@@ -16,11 +17,24 @@ import (
 )
 
 const (
-	paramProjectID = "project_id"
-	paramProvider  = "provider"
-	paramName      = "name"
-	paramCursor    = "cursor"
-	paramLimit     = "limit"
+	paramProjectID   = "project_id"
+	paramProvider    = "provider"
+	paramName        = "name"
+	paramCursor      = "cursor"
+	paramLimit       = "limit"
+	paramProfileID   = "profile_id"
+	paramLabelFilter = "label_filter"
+
+	titleProjectID        = "Project ID"
+	titleProvider         = "Provider"
+	titlePaginationCursor = "Pagination Cursor"
+	titlePageSize         = "Page Size"
+	titleProfileID        = "Profile ID"
+	titleProfileName      = "Profile Name"
+	titleLabelFilter      = "Label Filter"
+
+	descProjectScopeName = "Project scope. Only valid with name lookup"
+	descPaginationCursor = "Cursor from previous response for pagination. Omit for first page"
 
 	keyResults    = "results"
 	keyHasMore    = "has_more"
@@ -64,358 +78,405 @@ func (t *Tools) Close() {
 	}
 }
 
-// wrapHandler wraps a tool handler with debug logging.
-func (t *Tools) wrapHandler(name string, handler server.ToolHandlerFunc) server.ToolHandlerFunc {
-	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func parseLogParams(req *mcp.CallToolRequest) any {
+	if req == nil || req.Params == nil || len(req.Params.Arguments) == 0 {
+		return map[string]any{}
+	}
+	var parsed any
+	if err := json.Unmarshal(req.Params.Arguments, &parsed); err != nil {
+		return string(req.Params.Arguments)
+	}
+	if parsed == nil {
+		return map[string]any{}
+	}
+	return parsed
+}
+
+// wrapTool wraps a typed tool handler with auth token resolution and debug logging.
+func wrapTool[In any](
+	t *Tools,
+	name string,
+	handler func(context.Context, In) (*mcp.CallToolResult, error),
+) mcp.ToolHandlerFor[In, any] {
+	return func(ctx context.Context, req *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
+		if req != nil && req.Extra != nil {
+			if headerToken := middleware.ExtractBearerToken(req.Extra.Header); headerToken != "" {
+				ctx = middleware.ContextWithToken(ctx, headerToken)
+			}
+		}
+		if middleware.TokenFromContext(ctx) == "" && t.cfg != nil && t.cfg.Minder.AuthToken != "" {
+			ctx = middleware.ContextWithToken(ctx, t.cfg.Minder.AuthToken)
+		}
+
 		start := time.Now()
-		t.logger.DebugContext(ctx, "tool invoked", "tool", name, "params", req.Params.Arguments)
-		result, err := handler(ctx, req)
-		hasError := err != nil
+		t.logger.DebugContext(ctx, "tool invoked", "tool", name, "params", parseLogParams(req))
+		result, err := handler(ctx, input)
+		hasError := err != nil || (result != nil && result.IsError)
 		t.logger.DebugContext(ctx, "tool completed", "tool", name, "duration", time.Since(start), "error", hasError)
-		return result, err
+		return result, nil, err
+	}
+}
+
+type propDef struct {
+	name   string
+	schema *jsonschema.Schema
+}
+
+func prop(name string, s *jsonschema.Schema) propDef {
+	return propDef{name: name, schema: s}
+}
+
+func stringProp(title, description string) *jsonschema.Schema {
+	return &jsonschema.Schema{
+		Type:        "string",
+		Title:       title,
+		Description: description,
+	}
+}
+
+func enumProp(title, description string, values ...string) *jsonschema.Schema {
+	enums := make([]any, len(values))
+	for i, v := range values {
+		enums[i] = v
+	}
+	return &jsonschema.Schema{
+		Type:        "string",
+		Title:       title,
+		Description: description,
+		Enum:        enums,
+	}
+}
+
+func numberProp(title, description string, minVal, maxVal float64) *jsonschema.Schema {
+	return &jsonschema.Schema{
+		Type:        "number",
+		Title:       title,
+		Description: description,
+		Minimum:     jsonschema.Ptr(minVal),
+		Maximum:     jsonschema.Ptr(maxVal),
+	}
+}
+
+func objectSchema(required []string, props ...propDef) *jsonschema.Schema {
+	s := &jsonschema.Schema{
+		Type: "object",
+	}
+	if len(props) > 0 {
+		s.Properties = make(map[string]*jsonschema.Schema, len(props))
+		s.PropertyOrder = make([]string, 0, len(props))
+		for _, p := range props {
+			s.Properties[p.name] = p.schema
+			s.PropertyOrder = append(s.PropertyOrder, p.name)
+		}
+	}
+	if len(required) > 0 {
+		s.Required = required
+	}
+	return s
+}
+
+func readOnlyAnnotations(title string) *mcp.ToolAnnotations {
+	return &mcp.ToolAnnotations{
+		Title:        title,
+		ReadOnlyHint: true,
 	}
 }
 
 // Register registers all MCP tools with the server.
-func (t *Tools) Register(s *server.MCPServer) {
+func (t *Tools) Register(s *mcp.Server) {
 	// Projects
-	s.AddTool(mcp.NewTool("minder_list_projects",
-		mcp.WithDescription("List projects accessible to the current user. "+
-			"If project_id is provided, lists child projects of that project. "+
-			"Otherwise, lists all top-level accessible projects."),
-		mcp.WithTitleAnnotation("List Projects"),
-		mcp.WithReadOnlyHintAnnotation(true),
-		mcp.WithString(paramProjectID,
-			mcp.Title("Project ID"),
-			mcp.Description("UUID of a parent project to list children for. Omit to list all accessible projects"),
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "minder_list_projects",
+		Description: "List projects accessible to the current user. " +
+			"If project_id is provided, lists child projects of that project. " +
+			"Otherwise, lists all top-level accessible projects.",
+		Annotations: readOnlyAnnotations("List Projects"),
+		InputSchema: objectSchema(nil,
+			prop(paramProjectID, stringProp(
+				titleProjectID,
+				"UUID of a parent project to list children for. Omit to list all accessible projects",
+			)),
 		),
-	), t.wrapHandler("minder_list_projects", t.listProjects))
+	}, wrapTool(t, "minder_list_projects", t.listProjects))
 
 	// Repositories
-	s.AddTool(mcp.NewTool("minder_list_repositories",
-		mcp.WithDescription("List repositories registered with Minder. "+
-			"Returns repository details including ID, name, owner, provider, and registration status. "+
-			"Supports cursor-based pagination."),
-		mcp.WithTitleAnnotation("List Repositories"),
-		mcp.WithReadOnlyHintAnnotation(true),
-		mcp.WithString(paramProjectID,
-			mcp.Title("Project ID"),
-			mcp.Description("Filter repositories by project UUID. Omit to list from all accessible projects"),
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "minder_list_repositories",
+		Description: "List repositories registered with Minder. " +
+			"Returns repository details including ID, name, owner, provider, and registration status. " +
+			"Supports cursor-based pagination.",
+		Annotations: readOnlyAnnotations("List Repositories"),
+		InputSchema: objectSchema(nil,
+			prop(paramProjectID, stringProp(
+				titleProjectID,
+				"Filter repositories by project UUID. Omit to list from all accessible projects",
+			)),
+			prop(paramProvider, stringProp(
+				titleProvider,
+				"Filter repositories by provider name (e.g., 'github')",
+			)),
+			prop(paramCursor, stringProp(titlePaginationCursor, descPaginationCursor)),
+			prop(paramLimit, numberProp(
+				titlePageSize,
+				"Maximum number of results per page (1-100)",
+				1, 100,
+			)),
 		),
-		mcp.WithString(paramProvider,
-			mcp.Title("Provider"),
-			mcp.Description("Filter repositories by provider name (e.g., 'github')"),
-		),
-		mcp.WithString(paramCursor,
-			mcp.Title("Pagination Cursor"),
-			mcp.Description("Cursor from previous response for pagination. Omit for first page"),
-		),
-		mcp.WithNumber(paramLimit,
-			mcp.Title("Page Size"),
-			mcp.Description("Maximum number of results per page (1-100)"),
-			mcp.Min(1),
-			mcp.Max(100),
-		),
-	), t.wrapHandler("minder_list_repositories", t.listRepositories))
+	}, wrapTool(t, "minder_list_repositories", t.listRepositories))
 
-	s.AddTool(mcp.NewTool("minder_get_repository",
-		mcp.WithDescription("Get a repository by ID or owner/name. "+
-			"Use repository_id for UUID lookup, or provide both owner and name for name lookup."),
-		mcp.WithTitleAnnotation("Get Repository"),
-		mcp.WithReadOnlyHintAnnotation(true),
-		mcp.WithString("repository_id",
-			mcp.Title("Repository ID"),
-			mcp.Description("UUID of the repository. Mutually exclusive with owner/name"),
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "minder_get_repository",
+		Description: "Get a repository by ID or owner/name. " +
+			"Use repository_id for UUID lookup, or provide both owner and name for name lookup.",
+		Annotations: readOnlyAnnotations("Get Repository"),
+		InputSchema: objectSchema(nil,
+			prop("repository_id", stringProp(
+				"Repository ID",
+				"UUID of the repository. Mutually exclusive with owner/name",
+			)),
+			prop("owner", stringProp(
+				"Owner",
+				"Repository owner or organization. Required with name for name lookup",
+			)),
+			prop(paramName, stringProp(
+				"Name",
+				"Repository name without owner prefix. Required with owner for name lookup",
+			)),
+			prop(paramProjectID, stringProp(titleProjectID, "Project scope. Only valid with owner/name lookup")),
+			prop(paramProvider, stringProp(titleProvider, "Provider filter. Only valid with owner/name lookup")),
 		),
-		mcp.WithString("owner",
-			mcp.Title("Owner"),
-			mcp.Description("Repository owner or organization. Required with name for name lookup"),
-		),
-		mcp.WithString(paramName,
-			mcp.Title("Name"),
-			mcp.Description("Repository name without owner prefix. Required with owner for name lookup"),
-		),
-		mcp.WithString(paramProjectID,
-			mcp.Title("Project ID"),
-			mcp.Description("Project scope. Only valid with owner/name lookup"),
-		),
-		mcp.WithString(paramProvider,
-			mcp.Title("Provider"),
-			mcp.Description("Provider filter. Only valid with owner/name lookup"),
-		),
-	), t.wrapHandler("minder_get_repository", t.getRepository))
+	}, wrapTool(t, "minder_get_repository", t.getRepository))
 
 	// Profiles
-	s.AddTool(mcp.NewTool("minder_list_profiles",
-		mcp.WithDescription("List security profiles configured in Minder. "+
-			"Returns profile names, IDs, and associated rule configurations."),
-		mcp.WithTitleAnnotation("List Profiles"),
-		mcp.WithReadOnlyHintAnnotation(true),
-		mcp.WithString(paramProjectID,
-			mcp.Title("Project ID"),
-			mcp.Description("Filter profiles by project UUID. Omit to list from all accessible projects"),
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "minder_list_profiles",
+		Description: "List security profiles configured in Minder. " +
+			"Returns profile names, IDs, and associated rule configurations.",
+		Annotations: readOnlyAnnotations("List Profiles"),
+		InputSchema: objectSchema(nil,
+			prop(paramProjectID, stringProp(
+				titleProjectID,
+				"Filter profiles by project UUID. Omit to list from all accessible projects",
+			)),
+			prop(paramLabelFilter, stringProp(titleLabelFilter, "Filter profiles by label selector expression")),
 		),
-		mcp.WithString("label_filter",
-			mcp.Title("Label Filter"),
-			mcp.Description("Filter profiles by label selector expression"),
-		),
-	), t.wrapHandler("minder_list_profiles", t.listProfiles))
+	}, wrapTool(t, "minder_list_profiles", t.listProfiles))
 
-	s.AddTool(mcp.NewTool("minder_get_profile",
-		mcp.WithDescription("Get a security profile by ID or name. "+
-			"Use profile_id for UUID lookup, or name for name lookup."),
-		mcp.WithTitleAnnotation("Get Profile"),
-		mcp.WithReadOnlyHintAnnotation(true),
-		mcp.WithString("profile_id",
-			mcp.Title("Profile ID"),
-			mcp.Description("UUID of the profile. Mutually exclusive with name"),
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "minder_get_profile",
+		Description: "Get a security profile by ID or name. " +
+			"Use profile_id for UUID lookup, or name for name lookup.",
+		Annotations: readOnlyAnnotations("Get Profile"),
+		InputSchema: objectSchema(nil,
+			prop(paramProfileID, stringProp(titleProfileID, "UUID of the profile. Mutually exclusive with name")),
+			prop(paramName, stringProp(titleProfileName, "Name of the profile. Mutually exclusive with profile_id")),
+			prop(paramProjectID, stringProp(titleProjectID, descProjectScopeName)),
 		),
-		mcp.WithString(paramName,
-			mcp.Title("Profile Name"),
-			mcp.Description("Name of the profile. Mutually exclusive with profile_id"),
-		),
-		mcp.WithString(paramProjectID,
-			mcp.Title("Project ID"),
-			mcp.Description("Project scope. Only valid with name lookup"),
-		),
-	), t.wrapHandler("minder_get_profile", t.getProfile))
+	}, wrapTool(t, "minder_get_profile", t.getProfile))
 
-	s.AddTool(mcp.NewTool("minder_get_profile_status",
-		mcp.WithDescription("Get the current evaluation status of a profile by ID or name. "+
-			"Use profile_id for UUID lookup, or name for name lookup. "+
-			"Returns compliance status and detailed per-rule evaluation results for all entities."),
-		mcp.WithTitleAnnotation("Get Profile Status"),
-		mcp.WithReadOnlyHintAnnotation(true),
-		mcp.WithString("profile_id",
-			mcp.Title("Profile ID"),
-			mcp.Description("UUID of the profile. Mutually exclusive with name"),
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "minder_get_profile_status",
+		Description: "Get the current evaluation status of a profile by ID or name. " +
+			"Use profile_id for UUID lookup, or name for name lookup. " +
+			"Returns compliance status and detailed per-rule evaluation results for all entities.",
+		Annotations: readOnlyAnnotations("Get Profile Status"),
+		InputSchema: objectSchema(nil,
+			prop(paramProfileID, stringProp(titleProfileID, "UUID of the profile. Mutually exclusive with name")),
+			prop(paramName, stringProp(titleProfileName, "Name of the profile. Mutually exclusive with profile_id")),
+			prop(paramProjectID, stringProp(titleProjectID, descProjectScopeName)),
 		),
-		mcp.WithString(paramName,
-			mcp.Title("Profile Name"),
-			mcp.Description("Name of the profile. Mutually exclusive with profile_id"),
-		),
-		mcp.WithString(paramProjectID,
-			mcp.Title("Project ID"),
-			mcp.Description("Project scope. Only valid with name lookup"),
-		),
-	), t.wrapHandler("minder_get_profile_status", t.getProfileStatus))
+	}, wrapTool(t, "minder_get_profile_status", t.getProfileStatus))
 
 	// Rule Types
-	s.AddTool(mcp.NewTool("minder_list_rule_types",
-		mcp.WithDescription("List available rule types that can be used in profiles. "+
-			"Returns rule type names, descriptions, and parameter schemas."),
-		mcp.WithTitleAnnotation("List Rule Types"),
-		mcp.WithReadOnlyHintAnnotation(true),
-		mcp.WithString(paramProjectID,
-			mcp.Title("Project ID"),
-			mcp.Description("Filter rule types by project UUID. Omit to list from all accessible projects"),
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "minder_list_rule_types",
+		Description: "List available rule types that can be used in profiles. " +
+			"Returns rule type names, descriptions, and parameter schemas.",
+		Annotations: readOnlyAnnotations("List Rule Types"),
+		InputSchema: objectSchema(nil,
+			prop(paramProjectID, stringProp(
+				titleProjectID,
+				"Filter rule types by project UUID. Omit to list from all accessible projects",
+			)),
 		),
-	), t.wrapHandler("minder_list_rule_types", t.listRuleTypes))
+	}, wrapTool(t, "minder_list_rule_types", t.listRuleTypes))
 
-	s.AddTool(mcp.NewTool("minder_get_rule_type",
-		mcp.WithDescription("Get a rule type by ID or name. "+
-			"Use rule_type_id for UUID lookup, or name for name lookup."),
-		mcp.WithTitleAnnotation("Get Rule Type"),
-		mcp.WithReadOnlyHintAnnotation(true),
-		mcp.WithString("rule_type_id",
-			mcp.Title("Rule Type ID"),
-			mcp.Description("UUID of the rule type. Mutually exclusive with name"),
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "minder_get_rule_type",
+		Description: "Get a rule type by ID or name. " +
+			"Use rule_type_id for UUID lookup, or name for name lookup.",
+		Annotations: readOnlyAnnotations("Get Rule Type"),
+		InputSchema: objectSchema(nil,
+			prop("rule_type_id", stringProp("Rule Type ID", "UUID of the rule type. Mutually exclusive with name")),
+			prop(paramName, stringProp("Rule Type Name", "Name of the rule type. Mutually exclusive with rule_type_id")),
+			prop(paramProjectID, stringProp(titleProjectID, descProjectScopeName)),
 		),
-		mcp.WithString(paramName,
-			mcp.Title("Rule Type Name"),
-			mcp.Description("Name of the rule type. Mutually exclusive with rule_type_id"),
-		),
-		mcp.WithString(paramProjectID,
-			mcp.Title("Project ID"),
-			mcp.Description("Project scope. Only valid with name lookup"),
-		),
-	), t.wrapHandler("minder_get_rule_type", t.getRuleType))
+	}, wrapTool(t, "minder_get_rule_type", t.getRuleType))
 
 	// Data Sources
-	s.AddTool(mcp.NewTool("minder_list_data_sources",
-		mcp.WithDescription("List data sources available for rule evaluations. "+
-			"Returns data source names, types, and configuration details."),
-		mcp.WithTitleAnnotation("List Data Sources"),
-		mcp.WithReadOnlyHintAnnotation(true),
-		mcp.WithString(paramProjectID,
-			mcp.Title("Project ID"),
-			mcp.Description("Filter data sources by project UUID. Omit to list from all accessible projects"),
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "minder_list_data_sources",
+		Description: "List data sources available for rule evaluations. " +
+			"Returns data source names, types, and configuration details.",
+		Annotations: readOnlyAnnotations("List Data Sources"),
+		InputSchema: objectSchema(nil,
+			prop(paramProjectID, stringProp(
+				titleProjectID,
+				"Filter data sources by project UUID. Omit to list from all accessible projects",
+			)),
 		),
-	), t.wrapHandler("minder_list_data_sources", t.listDataSources))
+	}, wrapTool(t, "minder_list_data_sources", t.listDataSources))
 
-	s.AddTool(mcp.NewTool("minder_get_data_source",
-		mcp.WithDescription("Get a data source by ID or name. "+
-			"Use data_source_id for UUID lookup, or name for name lookup."),
-		mcp.WithTitleAnnotation("Get Data Source"),
-		mcp.WithReadOnlyHintAnnotation(true),
-		mcp.WithString("data_source_id",
-			mcp.Title("Data Source ID"),
-			mcp.Description("UUID of the data source. Mutually exclusive with name"),
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "minder_get_data_source",
+		Description: "Get a data source by ID or name. " +
+			"Use data_source_id for UUID lookup, or name for name lookup.",
+		Annotations: readOnlyAnnotations("Get Data Source"),
+		InputSchema: objectSchema(nil,
+			prop("data_source_id", stringProp("Data Source ID", "UUID of the data source. Mutually exclusive with name")),
+			prop(paramName, stringProp("Data Source Name", "Name of the data source. Mutually exclusive with data_source_id")),
+			prop(paramProjectID, stringProp(titleProjectID, descProjectScopeName)),
 		),
-		mcp.WithString(paramName,
-			mcp.Title("Data Source Name"),
-			mcp.Description("Name of the data source. Mutually exclusive with data_source_id"),
-		),
-		mcp.WithString(paramProjectID,
-			mcp.Title("Project ID"),
-			mcp.Description("Project scope. Only valid with name lookup"),
-		),
-	), t.wrapHandler("minder_get_data_source", t.getDataSource))
+	}, wrapTool(t, "minder_get_data_source", t.getDataSource))
 
 	// Providers
-	s.AddTool(mcp.NewTool("minder_list_providers",
-		mcp.WithDescription("List configured providers (e.g., GitHub, GitLab). "+
-			"Returns provider names, types, and connection status. Supports cursor-based pagination."),
-		mcp.WithTitleAnnotation("List Providers"),
-		mcp.WithReadOnlyHintAnnotation(true),
-		mcp.WithString(paramProjectID,
-			mcp.Title("Project ID"),
-			mcp.Description("Filter providers by project UUID. Omit to list from all accessible projects"),
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "minder_list_providers",
+		Description: "List configured providers (e.g., GitHub, GitLab). " +
+			"Returns provider names, types, and connection status. Supports cursor-based pagination.",
+		Annotations: readOnlyAnnotations("List Providers"),
+		InputSchema: objectSchema(nil,
+			prop(paramProjectID, stringProp(
+				titleProjectID,
+				"Filter providers by project UUID. Omit to list from all accessible projects",
+			)),
+			prop(paramCursor, stringProp(titlePaginationCursor, descPaginationCursor)),
+			prop(paramLimit, numberProp(
+				titlePageSize,
+				"Maximum number of results per page (1-100)",
+				1, 100,
+			)),
 		),
-		mcp.WithString(paramCursor,
-			mcp.Title("Pagination Cursor"),
-			mcp.Description("Cursor from previous response for pagination. Omit for first page"),
-		),
-		mcp.WithNumber(paramLimit,
-			mcp.Title("Page Size"),
-			mcp.Description("Maximum number of results per page (1-100)"),
-			mcp.Min(1),
-			mcp.Max(100),
-		),
-	), t.wrapHandler("minder_list_providers", t.listProviders))
+	}, wrapTool(t, "minder_list_providers", t.listProviders))
 
-	s.AddTool(mcp.NewTool("minder_get_provider",
-		mcp.WithDescription("Get detailed information about a provider by its name. Returns provider configuration and capabilities."),
-		mcp.WithTitleAnnotation("Get Provider"),
-		mcp.WithReadOnlyHintAnnotation(true),
-		mcp.WithString(paramName,
-			mcp.Required(),
-			mcp.Title("Provider Name"),
-			mcp.Description("Name of the provider to retrieve (e.g., 'github')"),
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "minder_get_provider",
+		Description: "Get detailed information about a provider by its name. " +
+			"Returns provider configuration and capabilities.",
+		Annotations: readOnlyAnnotations("Get Provider"),
+		InputSchema: objectSchema([]string{paramName},
+			prop(paramName, stringProp("Provider Name", "Name of the provider to retrieve (e.g., 'github')")),
+			prop(paramProjectID, stringProp(
+				titleProjectID,
+				"Project UUID to scope the lookup. Omit to search all accessible projects",
+			)),
 		),
-		mcp.WithString(paramProjectID,
-			mcp.Title("Project ID"),
-			mcp.Description("Project UUID to scope the lookup. Omit to search all accessible projects"),
-		),
-	), t.wrapHandler("minder_get_provider", t.getProvider))
+	}, wrapTool(t, "minder_get_provider", t.getProvider))
 
 	// Artifacts
-	s.AddTool(mcp.NewTool("minder_list_artifacts",
-		mcp.WithDescription("List artifacts (container images, packages) tracked by Minder. "+
-			"Returns artifact names, versions, and associated repositories."),
-		mcp.WithTitleAnnotation("List Artifacts"),
-		mcp.WithReadOnlyHintAnnotation(true),
-		mcp.WithString(paramProjectID,
-			mcp.Title("Project ID"),
-			mcp.Description("Filter artifacts by project UUID. Omit to list from all accessible projects"),
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "minder_list_artifacts",
+		Description: "List artifacts (container images, packages) tracked by Minder. " +
+			"Returns artifact names, versions, and associated repositories.",
+		Annotations: readOnlyAnnotations("List Artifacts"),
+		InputSchema: objectSchema(nil,
+			prop(paramProjectID, stringProp(
+				titleProjectID,
+				"Filter artifacts by project UUID. Omit to list from all accessible projects",
+			)),
+			prop(paramProvider, stringProp(
+				titleProvider,
+				"Filter artifacts by provider name (e.g., 'github')",
+			)),
 		),
-		mcp.WithString(paramProvider,
-			mcp.Title("Provider"),
-			mcp.Description("Filter artifacts by provider name (e.g., 'github')"),
-		),
-	), t.wrapHandler("minder_list_artifacts", t.listArtifacts))
+	}, wrapTool(t, "minder_list_artifacts", t.listArtifacts))
 
-	s.AddTool(mcp.NewTool("minder_get_artifact",
-		mcp.WithDescription("Get an artifact by ID or name. "+
-			"Use artifact_id for UUID lookup, or name for name lookup."),
-		mcp.WithTitleAnnotation("Get Artifact"),
-		mcp.WithReadOnlyHintAnnotation(true),
-		mcp.WithString("artifact_id",
-			mcp.Title("Artifact ID"),
-			mcp.Description("UUID of the artifact. Mutually exclusive with name"),
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "minder_get_artifact",
+		Description: "Get an artifact by ID or name. " +
+			"Use artifact_id for UUID lookup, or name for name lookup.",
+		Annotations: readOnlyAnnotations("Get Artifact"),
+		InputSchema: objectSchema(nil,
+			prop("artifact_id", stringProp("Artifact ID", "UUID of the artifact. Mutually exclusive with name")),
+			prop(paramName, stringProp(
+				"Artifact Name",
+				"Full artifact name including registry path. Mutually exclusive with artifact_id",
+			)),
+			prop(paramProjectID, stringProp(titleProjectID, descProjectScopeName)),
+			prop(paramProvider, stringProp(titleProvider, "Provider filter. Only valid with name lookup")),
 		),
-		mcp.WithString(paramName,
-			mcp.Title("Artifact Name"),
-			mcp.Description("Full artifact name including registry path. Mutually exclusive with artifact_id"),
-		),
-		mcp.WithString(paramProjectID,
-			mcp.Title("Project ID"),
-			mcp.Description("Project scope. Only valid with name lookup"),
-		),
-		mcp.WithString(paramProvider,
-			mcp.Title("Provider"),
-			mcp.Description("Provider filter. Only valid with name lookup"),
-		),
-	), t.wrapHandler("minder_get_artifact", t.getArtifact))
+	}, wrapTool(t, "minder_get_artifact", t.getArtifact))
 
 	// Evaluation Results
-	s.AddTool(mcp.NewTool("minder_list_evaluation_history",
-		mcp.WithDescription("List historical evaluation results for profile rules. "+
-			"Returns evaluation timestamps, statuses, and entity details with filtering support. "+
-			"Supports cursor-based pagination with total record count."),
-		mcp.WithTitleAnnotation("List Evaluation History"),
-		mcp.WithReadOnlyHintAnnotation(true),
-		mcp.WithString(paramProjectID,
-			mcp.Title("Project ID"),
-			mcp.Description("Filter by project UUID. Omit to list from all accessible projects"),
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "minder_list_evaluation_history",
+		Description: "List historical evaluation results for profile rules. " +
+			"Returns evaluation timestamps, statuses, and entity details with filtering support. " +
+			"Supports cursor-based pagination with total record count.",
+		Annotations: readOnlyAnnotations("List Evaluation History"),
+		InputSchema: objectSchema(nil,
+			prop(paramProjectID, stringProp(
+				titleProjectID,
+				"Filter by project UUID. Omit to list from all accessible projects",
+			)),
+			prop("profile_name", stringProp(titleProfileName, "Filter evaluations by profile name")),
+			prop("entity_type", enumProp(
+				"Entity Type",
+				"Filter by the type of entity that was evaluated",
+				"repository", "artifact", "pull_request",
+			)),
+			prop("entity_name", stringProp("Entity Name", "Filter evaluations by entity name")),
+			prop("evaluation_status", enumProp(
+				"Evaluation Status",
+				"Filter by evaluation result status",
+				"success", "failure", "error", "skipped", "pending",
+			)),
+			prop("remediation_status", enumProp(
+				"Remediation Status",
+				"Filter by auto-remediation status",
+				"success", "failure", "error", "skipped", "not_available", "pending",
+			)),
+			prop("alert_status", enumProp(
+				"Alert Status",
+				"Filter by alert notification status",
+				"on", "off", "error", "skipped", "not_available",
+			)),
+			prop("from", stringProp(
+				"From Time",
+				"Start of time range filter in RFC3339 format (e.g., 2024-01-15T09:00:00Z)",
+			)),
+			prop("to", stringProp(
+				"To Time",
+				"End of time range filter in RFC3339 format (e.g., 2024-01-15T17:00:00Z)",
+			)),
+			prop(paramCursor, stringProp(titlePaginationCursor, descPaginationCursor)),
+			prop("page_size", numberProp(
+				titlePageSize,
+				"Number of results per page (1-100)",
+				1, 100,
+			)),
+			prop(paramLabelFilter, stringProp(
+				titleLabelFilter,
+				"Filter by profile labels. '*' includes all (default), "+
+					"empty for unlabeled only. Prefix with '!' to exclude (e.g., '!system').",
+			)),
 		),
-		mcp.WithString("profile_name",
-			mcp.Title("Profile Name"),
-			mcp.Description("Filter evaluations by profile name"),
-		),
-		mcp.WithString("entity_type",
-			mcp.Title("Entity Type"),
-			mcp.Description("Filter by the type of entity that was evaluated"),
-			mcp.Enum("repository", "artifact", "pull_request"),
-		),
-		mcp.WithString("entity_name",
-			mcp.Title("Entity Name"),
-			mcp.Description("Filter evaluations by entity name"),
-		),
-		mcp.WithString("evaluation_status",
-			mcp.Title("Evaluation Status"),
-			mcp.Description("Filter by evaluation result status"),
-			mcp.Enum("success", "failure", "error", "skipped", "pending"),
-		),
-		mcp.WithString("remediation_status",
-			mcp.Title("Remediation Status"),
-			mcp.Description("Filter by auto-remediation status"),
-			mcp.Enum("success", "failure", "error", "skipped", "not_available", "pending"),
-		),
-		mcp.WithString("alert_status",
-			mcp.Title("Alert Status"),
-			mcp.Description("Filter by alert notification status"),
-			mcp.Enum("on", "off", "error", "skipped", "not_available"),
-		),
-		mcp.WithString("from",
-			mcp.Title("From Time"),
-			mcp.Description("Start of time range filter in RFC3339 format (e.g., 2024-01-15T09:00:00Z)"),
-		),
-		mcp.WithString("to",
-			mcp.Title("To Time"),
-			mcp.Description("End of time range filter in RFC3339 format (e.g., 2024-01-15T17:00:00Z)"),
-		),
-		mcp.WithString(paramCursor,
-			mcp.Title("Pagination Cursor"),
-			mcp.Description("Cursor from previous response for pagination. Omit for first page"),
-		),
-		mcp.WithNumber("page_size",
-			mcp.Title("Page Size"),
-			mcp.Description("Number of results per page (1-100)"),
-			mcp.Min(1),
-			mcp.Max(100),
-		),
-		mcp.WithString("label_filter",
-			mcp.Title("Label Filter"),
-			mcp.Description("Filter by profile labels. '*' includes all (default), "+
-				"empty for unlabeled only. Prefix with '!' to exclude (e.g., '!system')."),
-		),
-	), t.wrapHandler("minder_list_evaluation_history", t.listEvaluationHistory))
+	}, wrapTool(t, "minder_list_evaluation_history", t.listEvaluationHistory))
 
 	// Dashboard - includes _meta.ui.resourceUri for MCP Apps support
-	dashboardTool := mcp.NewTool("minder_show_dashboard",
-		mcp.WithDescription("Display the Minder Compliance Dashboard - an interactive visual interface "+
-			"showing repository security posture, profile compliance status, and evaluation history "+
-			"across all monitored repositories"),
-		mcp.WithTitleAnnotation("Show Compliance Dashboard"),
-		mcp.WithReadOnlyHintAnnotation(true),
-	)
-	dashboardTool.Meta = mcp.NewMetaFromMap(map[string]any{
-		"ui": map[string]any{
-			"resourceUri": resources.DashboardURI,
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "minder_show_dashboard",
+		Description: "Display the Minder Compliance Dashboard - an interactive visual interface " +
+			"showing repository security posture, profile compliance status, and evaluation history " +
+			"across all monitored repositories",
+		Annotations: readOnlyAnnotations("Show Compliance Dashboard"),
+		InputSchema: objectSchema(nil),
+		Meta: mcp.Meta{
+			"ui": map[string]any{
+				"resourceUri": resources.DashboardURI,
+			},
 		},
-	})
-	s.AddTool(dashboardTool, t.wrapHandler("minder_show_dashboard", t.showComplianceDashboard))
+	}, wrapTool(t, "minder_show_dashboard", t.showComplianceDashboard))
 }
 
 // getClient returns a MinderClient using the configured factory.

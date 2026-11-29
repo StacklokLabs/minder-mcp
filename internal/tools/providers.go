@@ -3,14 +3,25 @@ package tools
 import (
 	"context"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	minderv1 "github.com/mindersec/minder/pkg/api/protobuf/go/minder/v1"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func (t *Tools) listProviders(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+type listProvidersInput struct {
+	ProjectID string  `json:"project_id,omitempty"`
+	Cursor    string  `json:"cursor,omitempty"`
+	Limit     float64 `json:"limit,omitempty"`
+}
+
+type getProviderInput struct {
+	Name      string `json:"name"`
+	ProjectID string `json:"project_id,omitempty"`
+}
+
+func (t *Tools) listProviders(ctx context.Context, input listProvidersInput) (*mcp.CallToolResult, error) {
 	client, err := t.getClient(ctx)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return newToolResultError(err.Error()), nil
 	}
 	defer func() { _ = client.Close() }()
 
@@ -18,9 +29,9 @@ func (t *Tools) listProviders(ctx context.Context, req mcp.CallToolRequest) (*mc
 		return errResult, nil
 	}
 
-	projectID := req.GetString(paramProjectID, "")
-	cursor := req.GetString(paramCursor, "")
-	limit := req.GetInt(paramLimit, 0)
+	projectID := input.ProjectID
+	cursor := input.Cursor
+	limit := int(input.Limit)
 
 	// Single project mode - preserves pagination
 	if projectID != "" {
@@ -38,7 +49,7 @@ func (t *Tools) listProviders(ctx context.Context, req mcp.CallToolRequest) (*mc
 
 		resp, err := client.Providers().ListProviders(ctx, reqProto)
 		if err != nil {
-			return mcp.NewToolResultError(MapGRPCError(err)), nil
+			return newToolResultError(MapGRPCError(err)), nil
 		}
 
 		result := map[string]any{
@@ -69,7 +80,7 @@ func (t *Tools) listProviders(ctx context.Context, req mcp.CallToolRequest) (*mc
 			return resp.Providers, nil
 		})
 	if err != nil {
-		return mcp.NewToolResultError(MapGRPCError(err)), nil
+		return newToolResultError(MapGRPCError(err)), nil
 	}
 
 	result := map[string]any{
@@ -80,10 +91,10 @@ func (t *Tools) listProviders(ctx context.Context, req mcp.CallToolRequest) (*mc
 	return marshalResult(result)
 }
 
-func (t *Tools) getProvider(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func (t *Tools) getProvider(ctx context.Context, input getProviderInput) (*mcp.CallToolResult, error) {
 	client, err := t.getClient(ctx)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return newToolResultError(err.Error()), nil
 	}
 	defer func() { _ = client.Close() }()
 
@@ -91,11 +102,11 @@ func (t *Tools) getProvider(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 		return errResult, nil
 	}
 
-	name := req.GetString(paramName, "")
-	projectID := req.GetString(paramProjectID, "")
+	name := input.Name
+	projectID := input.ProjectID
 
 	if name == "" {
-		return mcp.NewToolResultError("name is required"), nil
+		return newToolResultError("name is required"), nil
 	}
 
 	// Search across projects if none specified
@@ -112,7 +123,7 @@ func (t *Tools) getProvider(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 		return resp.Provider, nil
 	})
 	if err != nil {
-		return mcp.NewToolResultError(MapGRPCError(err)), nil
+		return newToolResultError(MapGRPCError(err)), nil
 	}
 
 	return marshalResult(provider)

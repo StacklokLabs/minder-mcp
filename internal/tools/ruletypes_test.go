@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	minderv1 "github.com/mindersec/minder/pkg/api/protobuf/go/minder/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -17,7 +16,7 @@ func TestListRuleTypes(t *testing.T) {
 	tests := []struct {
 		name        string
 		mockSetup   func(*mockMinderClient)
-		params      map[string]any
+		input       listRuleTypesInput
 		wantErr     bool
 		errContains string
 		wantInResp  string
@@ -31,7 +30,7 @@ func TestListRuleTypes(t *testing.T) {
 					},
 				}
 			},
-			params:     map[string]any{},
+			input:      listRuleTypesInput{},
 			wantErr:    false,
 			wantInResp: "secret_scanning",
 		},
@@ -40,7 +39,7 @@ func TestListRuleTypes(t *testing.T) {
 			mockSetup: func(m *mockMinderClient) {
 				m.ruleTypes.listErr = status.Error(codes.PermissionDenied, "no access")
 			},
-			params:      map[string]any{"project_id": "test-project"},
+			input:       listRuleTypesInput{ProjectID: "test-project"},
 			wantErr:     true,
 			errContains: "Permission denied",
 		},
@@ -54,10 +53,7 @@ func TestListRuleTypes(t *testing.T) {
 			tt.mockSetup(mockClient)
 			tools := newTestTools(mockClient)
 
-			req := mcp.CallToolRequest{}
-			req.Params.Arguments = tt.params
-
-			result, err := tools.listRuleTypes(context.Background(), req)
+			result, err := tools.listRuleTypes(context.Background(), tt.input)
 			if err != nil {
 				t.Fatalf("listRuleTypes() returned Go error: %v", err)
 			}
@@ -89,7 +85,7 @@ func TestGetRuleType(t *testing.T) {
 	tests := []struct {
 		name        string
 		mockSetup   func(*mockMinderClient)
-		params      map[string]any
+		input       getRuleTypeInput
 		wantErr     bool
 		errContains string
 		wantInResp  string
@@ -101,7 +97,7 @@ func TestGetRuleType(t *testing.T) {
 					RuleType: &minderv1.RuleType{Name: "my-rule"},
 				}
 			},
-			params:     map[string]any{"rule_type_id": "rt-123"},
+			input:      getRuleTypeInput{RuleTypeID: "rt-123"},
 			wantErr:    false,
 			wantInResp: "my-rule",
 		},
@@ -112,14 +108,14 @@ func TestGetRuleType(t *testing.T) {
 					RuleType: &minderv1.RuleType{Name: "named-rule"},
 				}
 			},
-			params:     map[string]any{"name": "named-rule"},
+			input:      getRuleTypeInput{Name: "named-rule"},
 			wantErr:    false,
 			wantInResp: "named-rule",
 		},
 		{
 			name:        "error when neither ID nor name provided",
 			mockSetup:   func(_ *mockMinderClient) {},
-			params:      map[string]any{},
+			input:       getRuleTypeInput{},
 			wantErr:     true,
 			errContains: "must be provided",
 		},
@@ -128,7 +124,7 @@ func TestGetRuleType(t *testing.T) {
 			mockSetup: func(m *mockMinderClient) {
 				m.ruleTypes.getByIDErr = status.Error(codes.NotFound, "not found")
 			},
-			params:      map[string]any{"rule_type_id": "nonexistent"},
+			input:       getRuleTypeInput{RuleTypeID: "nonexistent"},
 			wantErr:     true,
 			errContains: "Not found",
 		},
@@ -142,10 +138,7 @@ func TestGetRuleType(t *testing.T) {
 			tt.mockSetup(mockClient)
 			tools := newTestTools(mockClient)
 
-			req := mcp.CallToolRequest{}
-			req.Params.Arguments = tt.params
-
-			result, err := tools.getRuleType(context.Background(), req)
+			result, err := tools.getRuleType(context.Background(), tt.input)
 			if err != nil {
 				t.Fatalf("getRuleType() returned Go error: %v", err)
 			}

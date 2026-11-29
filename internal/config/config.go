@@ -5,7 +5,11 @@ import (
 	"errors"
 	"os"
 	"strconv"
+	"time"
 )
+
+// DefaultSessionTimeout is the default idle timeout for stateful MCP HTTP sessions.
+const DefaultSessionTimeout = 30 * time.Minute
 
 // EnvReader is a function type for reading environment variables.
 type EnvReader func(key string) string
@@ -32,8 +36,10 @@ type MinderConfig struct {
 
 // MCPConfig holds MCP server configuration.
 type MCPConfig struct {
-	Port         int
-	EndpointPath string
+	Port                       int
+	EndpointPath               string
+	SessionTimeout             time.Duration
+	DisableLocalhostProtection bool
 }
 
 // Load reads configuration from environment variables using the default OS reader.
@@ -52,8 +58,10 @@ func LoadWithReader(getEnv EnvReader) *Config {
 			Insecure:  getEnvBool(getEnv, "MINDER_INSECURE", false),
 		},
 		MCP: MCPConfig{
-			Port:         getEnvInt(getEnv, "MCP_PORT", 8080),
-			EndpointPath: getEnvDefault(getEnv, "MCP_ENDPOINT_PATH", "/mcp"),
+			Port:                       getEnvInt(getEnv, "MCP_PORT", 8080),
+			EndpointPath:               getEnvDefault(getEnv, "MCP_ENDPOINT_PATH", "/mcp"),
+			SessionTimeout:             getEnvDuration(getEnv, "MCP_SESSION_TIMEOUT", DefaultSessionTimeout),
+			DisableLocalhostProtection: getEnvBool(getEnv, "MCP_DISABLE_LOCALHOST_PROTECTION", false),
 		},
 	}
 }
@@ -86,6 +94,15 @@ func getEnvBool(getEnv EnvReader, key string, defaultValue bool) bool {
 	if value := getEnv(key); value != "" {
 		if boolVal, err := strconv.ParseBool(value); err == nil {
 			return boolVal
+		}
+	}
+	return defaultValue
+}
+
+func getEnvDuration(getEnv EnvReader, key string, defaultValue time.Duration) time.Duration {
+	if value := getEnv(key); value != "" {
+		if d, err := time.ParseDuration(value); err == nil && d >= 0 {
+			return d
 		}
 	}
 	return defaultValue

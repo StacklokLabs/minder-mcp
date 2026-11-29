@@ -39,12 +39,13 @@ MCP server exposing Minder's read-only operations via streaming HTTP transport. 
 
 ## MCP Tool Conventions
 
+Uses the official MCP Go SDK (`github.com/modelcontextprotocol/go-sdk/mcp`):
+
 - Names: `minder_<action>_<resource>` (snake_case)
 - All tools are read-only
-- Use `mcp.WithTitleAnnotation()` for display titles
-- Use `mcp.WithReadOnlyHintAnnotation(true)` for all tools
-- Use `mcp.Enum()` for constrained values
-- Use `mcp.Title()` for parameter display names
+- Register tools with `mcp.AddTool` and typed input structs
+- Set `Annotations: &mcp.ToolAnnotations{Title: "...", ReadOnlyHint: true}` for display titles and read-only hints
+- Use `*jsonschema.Schema` (`Enum`, `Minimum`, `Maximum`, `Title`, `Description`) for parameter metadata and constraints
 
 ## Compliance Dashboard (MCP Apps)
 

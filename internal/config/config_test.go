@@ -2,6 +2,7 @@ package config
 
 import (
 	"testing"
+	"time"
 )
 
 // mockEnvReader creates an EnvReader from a map of key-value pairs.
@@ -37,19 +38,27 @@ func TestLoadWithReader_Defaults(t *testing.T) {
 	if cfg.MCP.EndpointPath != "/mcp" {
 		t.Errorf("EndpointPath = %q, want %q", cfg.MCP.EndpointPath, "/mcp")
 	}
+	if cfg.MCP.SessionTimeout != 30*time.Minute {
+		t.Errorf("SessionTimeout = %v, want %v", cfg.MCP.SessionTimeout, 30*time.Minute)
+	}
+	if cfg.MCP.DisableLocalhostProtection != false {
+		t.Errorf("DisableLocalhostProtection = %v, want false", cfg.MCP.DisableLocalhostProtection)
+	}
 }
 
 func TestLoadWithReader_CustomValues(t *testing.T) {
 	t.Parallel()
 
 	env := map[string]string{
-		"LOG_LEVEL":          "debug",
-		"MINDER_AUTH_TOKEN":  "test-token",
-		"MINDER_SERVER_HOST": "localhost",
-		"MINDER_SERVER_PORT": "9090",
-		"MINDER_INSECURE":    "true",
-		"MCP_PORT":           "3000",
-		"MCP_ENDPOINT_PATH":  "/api/mcp",
+		"LOG_LEVEL":                        "debug",
+		"MINDER_AUTH_TOKEN":                "test-token",
+		"MINDER_SERVER_HOST":               "localhost",
+		"MINDER_SERVER_PORT":               "9090",
+		"MINDER_INSECURE":                  "true",
+		"MCP_PORT":                         "3000",
+		"MCP_ENDPOINT_PATH":                "/api/mcp",
+		"MCP_SESSION_TIMEOUT":              "15m",
+		"MCP_DISABLE_LOCALHOST_PROTECTION": "true",
 	}
 
 	cfg := LoadWithReader(mockEnvReader(env))
@@ -74,6 +83,12 @@ func TestLoadWithReader_CustomValues(t *testing.T) {
 	}
 	if cfg.MCP.EndpointPath != "/api/mcp" {
 		t.Errorf("EndpointPath = %q, want %q", cfg.MCP.EndpointPath, "/api/mcp")
+	}
+	if cfg.MCP.SessionTimeout != 15*time.Minute {
+		t.Errorf("SessionTimeout = %v, want %v", cfg.MCP.SessionTimeout, 15*time.Minute)
+	}
+	if cfg.MCP.DisableLocalhostProtection != true {
+		t.Errorf("DisableLocalhostProtection = %v, want true", cfg.MCP.DisableLocalhostProtection)
 	}
 }
 
@@ -253,6 +268,64 @@ func TestGetEnvBool(t *testing.T) {
 			got := getEnvBool(mockEnvReader(tt.env), tt.key, tt.defaultValue)
 			if got != tt.want {
 				t.Errorf("getEnvBool() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestGetEnvDuration(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		env          map[string]string
+		key          string
+		defaultValue time.Duration
+		want         time.Duration
+	}{
+		{
+			name:         "parses valid duration",
+			env:          map[string]string{"TIMEOUT": "45s"},
+			key:          "TIMEOUT",
+			defaultValue: 30 * time.Minute,
+			want:         45 * time.Second,
+		},
+		{
+			name:         "allows zero duration to disable timeout",
+			env:          map[string]string{"TIMEOUT": "0s"},
+			key:          "TIMEOUT",
+			defaultValue: 30 * time.Minute,
+			want:         0,
+		},
+		{
+			name:         "returns default for negative duration",
+			env:          map[string]string{"TIMEOUT": "-5m"},
+			key:          "TIMEOUT",
+			defaultValue: 30 * time.Minute,
+			want:         30 * time.Minute,
+		},
+		{
+			name:         "returns default for invalid duration",
+			env:          map[string]string{"TIMEOUT": "invalid"},
+			key:          "TIMEOUT",
+			defaultValue: 30 * time.Minute,
+			want:         30 * time.Minute,
+		},
+		{
+			name:         "returns default for missing key",
+			env:          map[string]string{},
+			key:          "TIMEOUT",
+			defaultValue: 30 * time.Minute,
+			want:         30 * time.Minute,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := getEnvDuration(mockEnvReader(tt.env), tt.key, tt.defaultValue)
+			if got != tt.want {
+				t.Errorf("getEnvDuration() = %v, want %v", got, tt.want)
 			}
 		})
 	}

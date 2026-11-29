@@ -3,14 +3,24 @@ package tools
 import (
 	"context"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	minderv1 "github.com/mindersec/minder/pkg/api/protobuf/go/minder/v1"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func (t *Tools) listRuleTypes(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+type listRuleTypesInput struct {
+	ProjectID string `json:"project_id,omitempty"`
+}
+
+type getRuleTypeInput struct {
+	RuleTypeID string `json:"rule_type_id,omitempty"`
+	Name       string `json:"name,omitempty"`
+	ProjectID  string `json:"project_id,omitempty"`
+}
+
+func (t *Tools) listRuleTypes(ctx context.Context, input listRuleTypesInput) (*mcp.CallToolResult, error) {
 	client, err := t.getClient(ctx)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return newToolResultError(err.Error()), nil
 	}
 	defer func() { _ = client.Close() }()
 
@@ -18,7 +28,7 @@ func (t *Tools) listRuleTypes(ctx context.Context, req mcp.CallToolRequest) (*mc
 		return errResult, nil
 	}
 
-	projectID := req.GetString(paramProjectID, "")
+	projectID := input.ProjectID
 
 	// Use multi-project aggregation when no project_id specified
 	ruleTypes, err := forEachProject(ctx, client, projectID, func(ctx context.Context, projID string) ([]*minderv1.RuleType, error) {
@@ -33,27 +43,27 @@ func (t *Tools) listRuleTypes(ctx context.Context, req mcp.CallToolRequest) (*mc
 		return resp.RuleTypes, nil
 	})
 	if err != nil {
-		return mcp.NewToolResultError(MapGRPCError(err)), nil
+		return newToolResultError(MapGRPCError(err)), nil
 	}
 
 	return marshalResult(ruleTypes)
 }
 
-func (t *Tools) getRuleType(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	ruleTypeID := req.GetString("rule_type_id", "")
-	name := req.GetString(paramName, "")
-	projectID := req.GetString(paramProjectID, "")
+func (t *Tools) getRuleType(ctx context.Context, input getRuleTypeInput) (*mcp.CallToolResult, error) {
+	ruleTypeID := input.RuleTypeID
+	name := input.Name
+	projectID := input.ProjectID
 
 	// Validate parameters
 	if errMsg := ValidateLookupParams(ruleTypeID, name, "rule_type_id", paramName, map[string]string{
 		paramProjectID: projectID,
 	}); errMsg != "" {
-		return mcp.NewToolResultError(errMsg), nil
+		return newToolResultError(errMsg), nil
 	}
 
 	client, err := t.getClient(ctx)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return newToolResultError(err.Error()), nil
 	}
 	defer func() { _ = client.Close() }()
 
@@ -69,7 +79,7 @@ func (t *Tools) getRuleType(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 			Id: ruleTypeID,
 		})
 		if err != nil {
-			return mcp.NewToolResultError(MapGRPCError(err)), nil
+			return newToolResultError(MapGRPCError(err)), nil
 		}
 		ruleType = resp.RuleType
 	} else {
@@ -87,7 +97,7 @@ func (t *Tools) getRuleType(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 			return resp.RuleType, nil
 		})
 		if err != nil {
-			return mcp.NewToolResultError(MapGRPCError(err)), nil
+			return newToolResultError(MapGRPCError(err)), nil
 		}
 	}
 

@@ -3,14 +3,24 @@ package tools
 import (
 	"context"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	minderv1 "github.com/mindersec/minder/pkg/api/protobuf/go/minder/v1"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func (t *Tools) listDataSources(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+type listDataSourcesInput struct {
+	ProjectID string `json:"project_id,omitempty"`
+}
+
+type getDataSourceInput struct {
+	DataSourceID string `json:"data_source_id,omitempty"`
+	Name         string `json:"name,omitempty"`
+	ProjectID    string `json:"project_id,omitempty"`
+}
+
+func (t *Tools) listDataSources(ctx context.Context, input listDataSourcesInput) (*mcp.CallToolResult, error) {
 	client, err := t.getClient(ctx)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return newToolResultError(err.Error()), nil
 	}
 	defer func() { _ = client.Close() }()
 
@@ -18,7 +28,7 @@ func (t *Tools) listDataSources(ctx context.Context, req mcp.CallToolRequest) (*
 		return errResult, nil
 	}
 
-	projectID := req.GetString(paramProjectID, "")
+	projectID := input.ProjectID
 
 	// Use multi-project aggregation when no project_id specified
 	dataSources, err := forEachProject(
@@ -35,27 +45,27 @@ func (t *Tools) listDataSources(ctx context.Context, req mcp.CallToolRequest) (*
 			return resp.DataSources, nil
 		})
 	if err != nil {
-		return mcp.NewToolResultError(MapGRPCError(err)), nil
+		return newToolResultError(MapGRPCError(err)), nil
 	}
 
 	return marshalResult(dataSources)
 }
 
-func (t *Tools) getDataSource(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	dataSourceID := req.GetString("data_source_id", "")
-	name := req.GetString(paramName, "")
-	projectID := req.GetString(paramProjectID, "")
+func (t *Tools) getDataSource(ctx context.Context, input getDataSourceInput) (*mcp.CallToolResult, error) {
+	dataSourceID := input.DataSourceID
+	name := input.Name
+	projectID := input.ProjectID
 
 	// Validate parameters
 	if errMsg := ValidateLookupParams(dataSourceID, name, "data_source_id", paramName, map[string]string{
 		paramProjectID: projectID,
 	}); errMsg != "" {
-		return mcp.NewToolResultError(errMsg), nil
+		return newToolResultError(errMsg), nil
 	}
 
 	client, err := t.getClient(ctx)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return newToolResultError(err.Error()), nil
 	}
 	defer func() { _ = client.Close() }()
 
@@ -71,7 +81,7 @@ func (t *Tools) getDataSource(ctx context.Context, req mcp.CallToolRequest) (*mc
 			Id: dataSourceID,
 		})
 		if err != nil {
-			return mcp.NewToolResultError(MapGRPCError(err)), nil
+			return newToolResultError(MapGRPCError(err)), nil
 		}
 		dataSource = resp.DataSource
 	} else {
@@ -91,7 +101,7 @@ func (t *Tools) getDataSource(ctx context.Context, req mcp.CallToolRequest) (*mc
 				return resp.DataSource, nil
 			})
 		if err != nil {
-			return mcp.NewToolResultError(MapGRPCError(err)), nil
+			return newToolResultError(MapGRPCError(err)), nil
 		}
 	}
 

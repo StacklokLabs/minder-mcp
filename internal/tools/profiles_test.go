@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	minderv1 "github.com/mindersec/minder/pkg/api/protobuf/go/minder/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -19,7 +18,7 @@ func TestListProfiles(t *testing.T) {
 	tests := []struct {
 		name        string
 		mockSetup   func(*mockMinderClient)
-		params      map[string]any
+		input       listProfilesInput
 		wantErr     bool
 		errContains string
 		wantInResp  string
@@ -33,7 +32,7 @@ func TestListProfiles(t *testing.T) {
 					},
 				}
 			},
-			params:     map[string]any{},
+			input:      listProfilesInput{},
 			wantErr:    false,
 			wantInResp: "test-profile",
 		},
@@ -46,7 +45,7 @@ func TestListProfiles(t *testing.T) {
 					},
 				}
 			},
-			params:     map[string]any{"project_id": "proj-456"},
+			input:      listProfilesInput{ProjectID: "proj-456"},
 			wantErr:    false,
 			wantInResp: "filtered-profile",
 		},
@@ -55,7 +54,7 @@ func TestListProfiles(t *testing.T) {
 			mockSetup: func(m *mockMinderClient) {
 				m.profiles.listErr = status.Error(codes.PermissionDenied, "access denied")
 			},
-			params:      map[string]any{"project_id": "test-project"},
+			input:       listProfilesInput{ProjectID: "test-project"},
 			wantErr:     true,
 			errContains: "Permission denied",
 		},
@@ -70,10 +69,7 @@ func TestListProfiles(t *testing.T) {
 
 			tools := newTestTools(mockClient)
 
-			req := mcp.CallToolRequest{}
-			req.Params.Arguments = tt.params
-
-			result, err := tools.listProfiles(context.Background(), req)
+			result, err := tools.listProfiles(context.Background(), tt.input)
 			if err != nil {
 				t.Fatalf("listProfiles() returned Go error: %v", err)
 			}
@@ -105,7 +101,7 @@ func TestGetProfile(t *testing.T) {
 	tests := []struct {
 		name        string
 		mockSetup   func(*mockMinderClient)
-		params      map[string]any
+		input       getProfileInput
 		wantErr     bool
 		errContains string
 		wantInResp  string
@@ -117,7 +113,7 @@ func TestGetProfile(t *testing.T) {
 					Profile: &minderv1.Profile{Name: "my-profile", Id: ptr("prof-123")},
 				}
 			},
-			params:     map[string]any{"profile_id": "prof-123"},
+			input:      getProfileInput{ProfileID: "prof-123"},
 			wantErr:    false,
 			wantInResp: "my-profile",
 		},
@@ -128,21 +124,21 @@ func TestGetProfile(t *testing.T) {
 					Profile: &minderv1.Profile{Name: "named-profile"},
 				}
 			},
-			params:     map[string]any{"name": "named-profile"},
+			input:      getProfileInput{Name: "named-profile"},
 			wantErr:    false,
 			wantInResp: "named-profile",
 		},
 		{
 			name:        "error when neither ID nor name provided",
 			mockSetup:   func(_ *mockMinderClient) {},
-			params:      map[string]any{},
+			input:       getProfileInput{},
 			wantErr:     true,
 			errContains: "must be provided",
 		},
 		{
 			name:        "error when both ID and name provided",
 			mockSetup:   func(_ *mockMinderClient) {},
-			params:      map[string]any{"profile_id": "123", "name": "test"},
+			input:       getProfileInput{ProfileID: "123", Name: "test"},
 			wantErr:     true,
 			errContains: "cannot specify both",
 		},
@@ -151,7 +147,7 @@ func TestGetProfile(t *testing.T) {
 			mockSetup: func(m *mockMinderClient) {
 				m.profiles.getByIDErr = status.Error(codes.NotFound, "profile not found")
 			},
-			params:      map[string]any{"profile_id": "nonexistent"},
+			input:       getProfileInput{ProfileID: "nonexistent"},
 			wantErr:     true,
 			errContains: "Not found",
 		},
@@ -166,10 +162,7 @@ func TestGetProfile(t *testing.T) {
 
 			tools := newTestTools(mockClient)
 
-			req := mcp.CallToolRequest{}
-			req.Params.Arguments = tt.params
-
-			result, err := tools.getProfile(context.Background(), req)
+			result, err := tools.getProfile(context.Background(), tt.input)
 			if err != nil {
 				t.Fatalf("getProfile() returned Go error: %v", err)
 			}
@@ -201,7 +194,7 @@ func TestGetProfileStatus(t *testing.T) {
 	tests := []struct {
 		name        string
 		mockSetup   func(*mockMinderClient)
-		params      map[string]any
+		input       getProfileInput
 		wantErr     bool
 		errContains string
 		checkReq    func(*testing.T, *mockMinderClient)
@@ -215,7 +208,7 @@ func TestGetProfileStatus(t *testing.T) {
 					},
 				}
 			},
-			params:  map[string]any{"name": "test-profile"},
+			input:   getProfileInput{Name: "test-profile"},
 			wantErr: false,
 			checkReq: func(t *testing.T, m *mockMinderClient) {
 				t.Helper()
@@ -239,7 +232,7 @@ func TestGetProfileStatus(t *testing.T) {
 					},
 				}
 			},
-			params:  map[string]any{"profile_id": "prof-123"},
+			input:   getProfileInput{ProfileID: "prof-123"},
 			wantErr: false,
 			checkReq: func(t *testing.T, m *mockMinderClient) {
 				t.Helper()
@@ -257,21 +250,21 @@ func TestGetProfileStatus(t *testing.T) {
 		{
 			name:        "error when neither ID nor name provided",
 			mockSetup:   func(_ *mockMinderClient) {},
-			params:      map[string]any{},
+			input:       getProfileInput{},
 			wantErr:     true,
 			errContains: "must be provided",
 		},
 		{
 			name:        "error when both ID and name provided",
 			mockSetup:   func(_ *mockMinderClient) {},
-			params:      map[string]any{"profile_id": "123", "name": "test"},
+			input:       getProfileInput{ProfileID: "123", Name: "test"},
 			wantErr:     true,
 			errContains: "cannot specify both",
 		},
 		{
 			name:        "error when project_id provided with ID lookup",
 			mockSetup:   func(_ *mockMinderClient) {},
-			params:      map[string]any{"profile_id": "123", "project_id": "proj-456"},
+			input:       getProfileInput{ProfileID: "123", ProjectID: "proj-456"},
 			wantErr:     true,
 			errContains: "not used with profile_id lookup",
 		},
@@ -280,7 +273,7 @@ func TestGetProfileStatus(t *testing.T) {
 			mockSetup: func(m *mockMinderClient) {
 				m.profiles.getStatusByNameErr = status.Error(codes.NotFound, "profile not found")
 			},
-			params:      map[string]any{"name": "missing"},
+			input:       getProfileInput{Name: "missing"},
 			wantErr:     true,
 			errContains: "Not found",
 		},
@@ -289,7 +282,7 @@ func TestGetProfileStatus(t *testing.T) {
 			mockSetup: func(m *mockMinderClient) {
 				m.profiles.getStatusByIDErr = status.Error(codes.NotFound, "profile not found")
 			},
-			params:      map[string]any{"profile_id": "nonexistent"},
+			input:       getProfileInput{ProfileID: "nonexistent"},
 			wantErr:     true,
 			errContains: "Not found",
 		},
@@ -304,10 +297,7 @@ func TestGetProfileStatus(t *testing.T) {
 
 			tools := newTestTools(mockClient)
 
-			req := mcp.CallToolRequest{}
-			req.Params.Arguments = tt.params
-
-			result, err := tools.getProfileStatus(context.Background(), req)
+			result, err := tools.getProfileStatus(context.Background(), tt.input)
 			if err != nil {
 				t.Fatalf("getProfileStatus() returned Go error: %v", err)
 			}

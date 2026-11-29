@@ -481,17 +481,16 @@ var dashboardHTML string
 The `minder_show_dashboard` tool triggers dashboard display:
 
 ```go
-func (t *Tools) ShowDashboard(ctx context.Context, params ShowDashboardParams) (*mcp.CallToolResult, error) {
+func (*Tools) showComplianceDashboard(_ context.Context, _ showDashboardInput) (*mcp.CallToolResult, error) {
     return &mcp.CallToolResult{
-        Content: []mcp.Content{
-            mcp.TextContent{
-                Type: "text",
-                Text: "Dashboard displayed",
+        Meta: mcp.Meta{
+            "ui": map[string]any{
+                "resourceUri": DashboardURI,
             },
         },
-        Meta: map[string]interface{}{
-            "ui": map[string]interface{}{
-                "resourceUri": DashboardURI,
+        Content: []mcp.Content{
+            &mcp.TextContent{
+                Text: "Opening Minder Compliance Dashboard...",
             },
         },
     }, nil

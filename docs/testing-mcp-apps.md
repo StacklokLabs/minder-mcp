@@ -117,7 +117,8 @@ Check that minder-mcp is running and accessible:
 ```bash
 curl http://localhost:9090/mcp -X POST \
   -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}'
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}'
 ```
 
 ### "Invalid session ID" error
@@ -151,9 +152,9 @@ cors.Options{
 
 The dashboard tool must include `_meta.ui.resourceUri` in its definition for hosts to preload the UI:
 ```go
-dashboardTool.Meta = mcp.NewMetaFromMap(map[string]any{
+Meta: mcp.Meta{
     "ui": map[string]any{
         "resourceUri": "ui://minder/compliance-dashboard",
     },
-})
+},
 ```

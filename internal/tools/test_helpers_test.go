@@ -6,7 +6,7 @@ import (
 	"log/slog"
 	"testing"
 
-	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/stacklok/minder-mcp/internal/config"
 )
@@ -22,9 +22,9 @@ func getResultText(t *testing.T, result *mcp.CallToolResult) string {
 	if len(result.Content) == 0 {
 		return ""
 	}
-	textContent, ok := mcp.AsTextContent(result.Content[0])
+	textContent, ok := result.Content[0].(*mcp.TextContent)
 	if !ok {
-		t.Fatalf("content is not TextContent, got %T", result.Content[0])
+		t.Fatalf("content is not *mcp.TextContent, got %T", result.Content[0])
 	}
 	return textContent.Text
 }

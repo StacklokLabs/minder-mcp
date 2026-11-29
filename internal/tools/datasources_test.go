@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	minderv1 "github.com/mindersec/minder/pkg/api/protobuf/go/minder/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -17,7 +16,7 @@ func TestListDataSources(t *testing.T) {
 	tests := []struct {
 		name        string
 		mockSetup   func(*mockMinderClient)
-		params      map[string]any
+		input       listDataSourcesInput
 		wantErr     bool
 		errContains string
 		wantInResp  string
@@ -31,7 +30,7 @@ func TestListDataSources(t *testing.T) {
 					},
 				}
 			},
-			params:     map[string]any{},
+			input:      listDataSourcesInput{},
 			wantErr:    false,
 			wantInResp: "osv-data",
 		},
@@ -40,7 +39,7 @@ func TestListDataSources(t *testing.T) {
 			mockSetup: func(m *mockMinderClient) {
 				m.dataSources.listErr = status.Error(codes.Unavailable, "service down")
 			},
-			params:      map[string]any{"project_id": "test-project"},
+			input:       listDataSourcesInput{ProjectID: "test-project"},
 			wantErr:     true,
 			errContains: "unavailable",
 		},
@@ -54,10 +53,7 @@ func TestListDataSources(t *testing.T) {
 			tt.mockSetup(mockClient)
 			tools := newTestTools(mockClient)
 
-			req := mcp.CallToolRequest{}
-			req.Params.Arguments = tt.params
-
-			result, err := tools.listDataSources(context.Background(), req)
+			result, err := tools.listDataSources(context.Background(), tt.input)
 			if err != nil {
 				t.Fatalf("listDataSources() returned Go error: %v", err)
 			}
@@ -89,7 +85,7 @@ func TestGetDataSource(t *testing.T) {
 	tests := []struct {
 		name        string
 		mockSetup   func(*mockMinderClient)
-		params      map[string]any
+		input       getDataSourceInput
 		wantErr     bool
 		errContains string
 		wantInResp  string
@@ -101,7 +97,7 @@ func TestGetDataSource(t *testing.T) {
 					DataSource: &minderv1.DataSource{Name: "my-datasource"},
 				}
 			},
-			params:     map[string]any{"data_source_id": "ds-123"},
+			input:      getDataSourceInput{DataSourceID: "ds-123"},
 			wantErr:    false,
 			wantInResp: "my-datasource",
 		},
@@ -112,14 +108,14 @@ func TestGetDataSource(t *testing.T) {
 					DataSource: &minderv1.DataSource{Name: "named-ds"},
 				}
 			},
-			params:     map[string]any{"name": "named-ds"},
+			input:      getDataSourceInput{Name: "named-ds"},
 			wantErr:    false,
 			wantInResp: "named-ds",
 		},
 		{
 			name:        "error when neither ID nor name provided",
 			mockSetup:   func(_ *mockMinderClient) {},
-			params:      map[string]any{},
+			input:       getDataSourceInput{},
 			wantErr:     true,
 			errContains: "must be provided",
 		},
@@ -128,7 +124,7 @@ func TestGetDataSource(t *testing.T) {
 			mockSetup: func(m *mockMinderClient) {
 				m.dataSources.getByIDErr = status.Error(codes.NotFound, "not found")
 			},
-			params:      map[string]any{"data_source_id": "nonexistent"},
+			input:       getDataSourceInput{DataSourceID: "nonexistent"},
 			wantErr:     true,
 			errContains: "Not found",
 		},
@@ -142,10 +138,7 @@ func TestGetDataSource(t *testing.T) {
 			tt.mockSetup(mockClient)
 			tools := newTestTools(mockClient)
 
-			req := mcp.CallToolRequest{}
-			req.Params.Arguments = tt.params
-
-			result, err := tools.getDataSource(context.Background(), req)
+			result, err := tools.getDataSource(context.Background(), tt.input)
 			if err != nil {
 				t.Fatalf("getDataSource() returned Go error: %v", err)
 			}

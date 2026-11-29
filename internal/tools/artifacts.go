@@ -3,14 +3,26 @@ package tools
 import (
 	"context"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	minderv1 "github.com/mindersec/minder/pkg/api/protobuf/go/minder/v1"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func (t *Tools) listArtifacts(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+type listArtifactsInput struct {
+	ProjectID string `json:"project_id,omitempty"`
+	Provider  string `json:"provider,omitempty"`
+}
+
+type getArtifactInput struct {
+	ArtifactID string `json:"artifact_id,omitempty"`
+	Name       string `json:"name,omitempty"`
+	ProjectID  string `json:"project_id,omitempty"`
+	Provider   string `json:"provider,omitempty"`
+}
+
+func (t *Tools) listArtifacts(ctx context.Context, input listArtifactsInput) (*mcp.CallToolResult, error) {
 	client, err := t.getClient(ctx)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return newToolResultError(err.Error()), nil
 	}
 	defer func() { _ = client.Close() }()
 
@@ -18,8 +30,8 @@ func (t *Tools) listArtifacts(ctx context.Context, req mcp.CallToolRequest) (*mc
 		return errResult, nil
 	}
 
-	projectID := req.GetString(paramProjectID, "")
-	provider := req.GetString(paramProvider, "")
+	projectID := input.ProjectID
+	provider := input.Provider
 
 	// Use multi-project aggregation when no project_id specified
 	artifacts, err := forEachProject(ctx, client, projectID, func(ctx context.Context, projID string) ([]*minderv1.Artifact, error) {
@@ -38,29 +50,29 @@ func (t *Tools) listArtifacts(ctx context.Context, req mcp.CallToolRequest) (*mc
 		return resp.Results, nil
 	})
 	if err != nil {
-		return mcp.NewToolResultError(MapGRPCError(err)), nil
+		return newToolResultError(MapGRPCError(err)), nil
 	}
 
 	return marshalResult(artifacts)
 }
 
-func (t *Tools) getArtifact(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	artifactID := req.GetString("artifact_id", "")
-	name := req.GetString(paramName, "")
-	projectID := req.GetString(paramProjectID, "")
-	provider := req.GetString(paramProvider, "")
+func (t *Tools) getArtifact(ctx context.Context, input getArtifactInput) (*mcp.CallToolResult, error) {
+	artifactID := input.ArtifactID
+	name := input.Name
+	projectID := input.ProjectID
+	provider := input.Provider
 
 	// Validate parameters
 	if errMsg := ValidateLookupParams(artifactID, name, "artifact_id", paramName, map[string]string{
 		paramProjectID: projectID,
 		paramProvider:  provider,
 	}); errMsg != "" {
-		return mcp.NewToolResultError(errMsg), nil
+		return newToolResultError(errMsg), nil
 	}
 
 	client, err := t.getClient(ctx)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return newToolResultError(err.Error()), nil
 	}
 	defer func() { _ = client.Close() }()
 
@@ -76,7 +88,7 @@ func (t *Tools) getArtifact(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 			Id: artifactID,
 		})
 		if err != nil {
-			return mcp.NewToolResultError(MapGRPCError(err)), nil
+			return newToolResultError(MapGRPCError(err)), nil
 		}
 		artifact = resp.Artifact
 	} else {
@@ -98,7 +110,7 @@ func (t *Tools) getArtifact(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 			return resp.Artifact, nil
 		})
 		if err != nil {
-			return mcp.NewToolResultError(MapGRPCError(err)), nil
+			return newToolResultError(MapGRPCError(err)), nil
 		}
 	}
 

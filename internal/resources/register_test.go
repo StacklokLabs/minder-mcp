@@ -2,48 +2,72 @@ package resources
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"strings"
 	"testing"
 
-	"github.com/mark3labs/mcp-go/mcp"
-	"github.com/mark3labs/mcp-go/server"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestRegister(t *testing.T) {
-	mcpServer := server.NewMCPServer(
-		"test-server",
-		"1.0.0",
-		server.WithResourceCapabilities(true, false),
-	)
+	ctx := context.Background()
+	mcpServer := mcp.NewServer(&mcp.Implementation{
+		Name:    "test-server",
+		Version: "1.0.0",
+	}, nil)
 
-	logger := slog.New(slog.NewTextHandler(nil, nil))
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	r := New(logger)
 
 	// Should not panic
 	r.Register(mcpServer)
-
-	// Verify it was registered by checking it doesn't panic on second registration
-	// (the MCP server allows duplicate registrations)
+	r.Register(mcpServer)
 	assert.NotNil(t, r)
+
+	// Verify resource listing and reading via in-memory transport
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := mcpServer.Connect(ctx, serverTransport, nil)
+	require.NoError(t, err)
+	defer func() { _ = serverSession.Close() }()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	require.NoError(t, err)
+	defer func() { _ = clientSession.Close() }()
+
+	listRes, err := clientSession.ListResources(ctx, nil)
+	require.NoError(t, err)
+	require.Len(t, listRes.Resources, 1)
+	assert.Equal(t, DashboardURI, listRes.Resources[0].URI)
+	assert.Equal(t, "Compliance Dashboard", listRes.Resources[0].Name)
+	assert.Equal(t, DashboardMIMEType, listRes.Resources[0].MIMEType)
+
+	readRes, err := clientSession.ReadResource(ctx, &mcp.ReadResourceParams{URI: DashboardURI})
+	require.NoError(t, err)
+	require.Len(t, readRes.Contents, 1)
+	assert.Equal(t, DashboardURI, readRes.Contents[0].URI)
+	assert.Equal(t, DashboardMIMEType, readRes.Contents[0].MIMEType)
+	assert.Contains(t, readRes.Contents[0].Text, "<!DOCTYPE html>")
 }
 
 func TestServeDashboardHTML(t *testing.T) {
 	ctx := context.Background()
-	req := mcp.ReadResourceRequest{}
+	req := &mcp.ReadResourceRequest{}
 
-	logger := slog.New(slog.NewTextHandler(nil, nil))
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	r := New(logger)
 
-	contents, err := r.serveDashboardHTML(ctx, req)
+	result, err := r.serveDashboardHTML(ctx, req)
 
 	require.NoError(t, err)
-	require.Len(t, contents, 1)
+	require.NotNil(t, result)
+	require.Len(t, result.Contents, 1)
 
-	textContent, ok := contents[0].(mcp.TextResourceContents)
-	require.True(t, ok, "expected TextResourceContents")
+	textContent := result.Contents[0]
+	require.NotNil(t, textContent)
 
 	assert.Equal(t, DashboardURI, textContent.URI)
 	assert.Equal(t, DashboardMIMEType, textContent.MIMEType)
