@@ -795,3 +795,348 @@ func TestHTTPHandlerConcurrentCallDuringSlowMinderRPC(t *testing.T) {
 	close(healthSrv.release)
 	<-callDone
 }
+
+func TestHTTPHandlerNotificationsCancelledCancelsGRPC(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		callIDRaw string
+	}{
+		{name: "numeric requestId", callIDRaw: `7`},
+		{name: "string requestId", callIDRaw: `"req-str-7"`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := context.Background()
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer func() { _ = lis.Close() }()
+
+			healthSrv := &blockingHealthServer{
+				entered:   make(chan struct{}, 1),
+				release:   make(chan struct{}),
+				cancelled: make(chan struct{}, 1),
+			}
+			grpcSrv := grpc.NewServer()
+			minderv1.RegisterHealthServiceServer(grpcSrv, healthSrv)
+			go func() { _ = grpcSrv.Serve(lis) }()
+			defer grpcSrv.Stop()
+
+			tok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+				"sub": "notify-cancel-test",
+				"exp": time.Now().Add(time.Hour).Unix(),
+			})
+			signedTok, err := tok.SignedString([]byte("secret"))
+			require.NoError(t, err)
+
+			cfg := &config.Config{
+				Minder: config.MinderConfig{
+					AuthToken: signedTok,
+					Host:      "127.0.0.1",
+					Port:      lis.Addr().(*net.TCPAddr).Port,
+					Insecure:  true,
+				},
+				MCP: config.MCPConfig{
+					Port:         8080,
+					EndpointPath: "/mcp",
+				},
+			}
+
+			mcpServer := newMCPServer(cfg, logger)
+			tl := tools.New(cfg, logger)
+			defer tl.Close()
+			tl.Register(mcpServer)
+			resources.New(logger).Register(mcpServer)
+
+			transportHandler := newMCPTransportHandler(cfg, logger, mcpServer, defaultHeartbeatInterval)
+			mux := http.NewServeMux()
+			mux.Handle("/mcp", transportHandler)
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+
+			// Initialize legacy 2025-11-25 session
+			initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"notify-cancel-client","version":"1.0"}}}`
+			initReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(initBody))
+			require.NoError(t, err)
+			initReq.Header.Set("Content-Type", "application/json")
+			initReq.Header.Set("Accept", "application/json, text/event-stream")
+			initResp, err := srv.Client().Do(initReq)
+			require.NoError(t, err)
+			_ = initResp.Body.Close()
+			sessionID := initResp.Header.Get("Mcp-Session-Id")
+			require.NotEmpty(t, sessionID)
+
+			// Start blocked tools/call and keep its HTTP connection open
+			callDone := make(chan int, 1)
+			go func() {
+				callBody := `{"jsonrpc":"2.0","id":` + tc.callIDRaw + `,"method":"tools/call","params":{"name":"minder_list_projects","arguments":{}}}`
+				req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(callBody))
+				if reqErr != nil {
+					callDone <- 0
+					return
+				}
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Accept", "application/json, text/event-stream")
+				req.Header.Set("Mcp-Session-Id", sessionID)
+				resp, doErr := srv.Client().Do(req)
+				if doErr != nil || resp == nil {
+					callDone <- 0
+					return
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				callDone <- resp.StatusCode
+			}()
+
+			select {
+			case <-healthSrv.entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for Minder CheckHealth to start")
+			}
+
+			// Unrelated session's notifications/cancelled must NOT cancel this session's call
+			otherCancelBody := `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":` + tc.callIDRaw + `}}`
+			otherReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(otherCancelBody))
+			require.NoError(t, err)
+			otherReq.Header.Set("Content-Type", "application/json")
+			otherReq.Header.Set("Accept", "application/json, text/event-stream")
+			otherReq.Header.Set("Mcp-Session-Id", generateSessionID())
+			otherResp, err := srv.Client().Do(otherReq)
+			require.NoError(t, err)
+			_ = otherResp.Body.Close()
+			assert.Equal(t, http.StatusAccepted, otherResp.StatusCode)
+			select {
+			case <-healthSrv.cancelled:
+				t.Fatal("notifications/cancelled from another session should not cancel this session's RPC")
+			case <-time.After(25 * time.Millisecond):
+			}
+
+			// Same-session notifications/cancelled must cancel the blocked Minder RPC immediately
+			cancelStart := time.Now()
+			cancelReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(otherCancelBody))
+			require.NoError(t, err)
+			cancelReq.Header.Set("Content-Type", "application/json")
+			cancelReq.Header.Set("Accept", "application/json, text/event-stream")
+			cancelReq.Header.Set("Mcp-Session-Id", sessionID)
+			cancelResp, err := srv.Client().Do(cancelReq)
+			require.NoError(t, err)
+			_ = cancelResp.Body.Close()
+			assert.Equal(t, http.StatusAccepted, cancelResp.StatusCode)
+
+			select {
+			case <-healthSrv.cancelled:
+				assert.Less(t, time.Since(cancelStart), 200*time.Millisecond)
+			case <-time.After(2 * time.Second):
+				t.Fatal("Minder gRPC context was not cancelled after notifications/cancelled")
+			}
+
+			select {
+			case statusCode := <-callDone:
+				assert.Equal(t, http.StatusOK, statusCode)
+			case <-time.After(2 * time.Second):
+				t.Fatal("in-flight HTTP POST did not finish after cancellation")
+			}
+
+			assert.Equal(t, 0, transportHandler.activeCallCount(), "active call registry must be empty after call finishes")
+		})
+	}
+}
+
+func TestHTTPHandlerResourceSubscribeUnsubscribe(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := &config.Config{
+		Minder: config.MinderConfig{
+			AuthToken: "test-token",
+			Host:      "localhost",
+			Port:      443,
+		},
+		MCP: config.MCPConfig{
+			Port:         8080,
+			EndpointPath: "/mcp",
+		},
+	}
+
+	mcpServer := newMCPServer(cfg, logger)
+	tl := tools.New(cfg, logger)
+	defer tl.Close()
+	tl.Register(mcpServer)
+	resources.New(logger).Register(mcpServer)
+
+	srv := httptest.NewServer(newHTTPHandler(cfg, logger, mcpServer))
+	defer srv.Close()
+
+	// Initialize legacy 2025-11-25 session and verify resources.subscribe capability is advertised
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"sub-client","version":"1.0"}}}`
+	initReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(initBody))
+	require.NoError(t, err)
+	initReq.Header.Set("Content-Type", "application/json")
+	initReq.Header.Set("Accept", "application/json, text/event-stream")
+	initResp, err := srv.Client().Do(initReq)
+	require.NoError(t, err)
+	initRaw, err := io.ReadAll(initResp.Body)
+	_ = initResp.Body.Close()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, initResp.StatusCode)
+	sessionID := initResp.Header.Get("Mcp-Session-Id")
+	require.NotEmpty(t, sessionID)
+	assert.Contains(t, string(initRaw), `"subscribe":true`)
+
+	for _, method := range []string{"resources/subscribe", "resources/unsubscribe"} {
+		body := `{"jsonrpc":"2.0","id":2,"method":"` + method + `","params":{"uri":"` + resources.DashboardURI + `"}}`
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(body))
+		require.NoError(t, reqErr)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Mcp-Session-Id", sessionID)
+
+		resp, doErr := srv.Client().Do(req)
+		require.NoError(t, doErr)
+		raw, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.NoError(t, readErr)
+		assert.Equal(t, http.StatusOK, resp.StatusCode, "%s status; body=%s", method, string(raw))
+
+		var rpcResp struct {
+			Error any `json:"error"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &rpcResp))
+		assert.Nil(t, rpcResp.Error, "%s returned JSON-RPC error: %s", method, string(raw))
+	}
+}
+
+func TestHTTPHandlerLegacyMissingSessionIDBehavior(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := &config.Config{
+		Minder: config.MinderConfig{
+			AuthToken: "test-token",
+			Host:      "localhost",
+			Port:      443,
+		},
+		MCP: config.MCPConfig{
+			Port:         8080,
+			EndpointPath: "/mcp",
+		},
+	}
+
+	mcpServer := newMCPServer(cfg, logger)
+	tl := tools.New(cfg, logger)
+	defer tl.Close()
+	tl.Register(mcpServer)
+	resources.New(logger).Register(mcpServer)
+
+	transportHandler := newMCPTransportHandler(cfg, logger, mcpServer, 40*time.Millisecond)
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", transportHandler)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// 1. Legacy non-initialize POST missing Mcp-Session-Id must return 404 Not Found
+	listBody := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
+	postReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(listBody))
+	require.NoError(t, err)
+	postReq.Header.Set("Content-Type", "application/json")
+	postReq.Header.Set("Accept", "application/json, text/event-stream")
+	postResp, err := srv.Client().Do(postReq)
+	require.NoError(t, err)
+	_ = postResp.Body.Close()
+	assert.Equal(t, http.StatusNotFound, postResp.StatusCode)
+
+	// 2. Legacy standalone GET missing Mcp-Session-Id must open an SSE stream (200 OK)
+	getCtx, cancelGET := context.WithCancel(ctx)
+	defer cancelGET()
+	getReq, err := http.NewRequestWithContext(getCtx, http.MethodGet, srv.URL+"/mcp", nil)
+	require.NoError(t, err)
+	getReq.Header.Set("Accept", "text/event-stream")
+	getResp, err := srv.Client().Do(getReq)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, getResp.StatusCode)
+
+	scanner := bufio.NewScanner(getResp.Body)
+	var sawOK bool
+	for scanner.Scan() {
+		if scanner.Text() == ": ok" {
+			sawOK = true
+			cancelGET()
+			break
+		}
+	}
+	_ = getResp.Body.Close()
+	assert.True(t, sawOK)
+
+	require.Eventually(t, func() bool {
+		return transportHandler.openStreamSessionCount() == 0
+	}, time.Second, 10*time.Millisecond)
+
+	// 3. Legacy GET with malformed Mcp-Session-Id must return 404 Not Found
+	badGetReq, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/mcp", nil)
+	require.NoError(t, err)
+	badGetReq.Header.Set("Accept", "text/event-stream")
+	badGetReq.Header.Set("Mcp-Session-Id", "malformed-id")
+	badGetResp, err := srv.Client().Do(badGetReq)
+	require.NoError(t, err)
+	_ = badGetResp.Body.Close()
+	assert.Equal(t, http.StatusNotFound, badGetResp.StatusCode)
+}
+
+func TestHTTPHandlerRootEndpointExactMatch(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := &config.Config{
+		Minder: config.MinderConfig{
+			AuthToken: "test-token",
+			Host:      "localhost",
+			Port:      443,
+		},
+		MCP: config.MCPConfig{
+			Port:         8080,
+			EndpointPath: "/",
+		},
+	}
+
+	mcpServer := newMCPServer(cfg, logger)
+	tl := tools.New(cfg, logger)
+	defer tl.Close()
+	tl.Register(mcpServer)
+	resources.New(logger).Register(mcpServer)
+
+	srv := httptest.NewServer(newHTTPHandler(cfg, logger, mcpServer))
+	defer srv.Close()
+
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"root-client","version":"1.0"}}}`
+
+	// Exact root "/" must succeed
+	rootReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/", bytes.NewBufferString(initBody))
+	require.NoError(t, err)
+	rootReq.Header.Set("Content-Type", "application/json")
+	rootReq.Header.Set("Accept", "application/json, text/event-stream")
+	rootResp, err := srv.Client().Do(rootReq)
+	require.NoError(t, err)
+	_ = rootResp.Body.Close()
+	assert.Equal(t, http.StatusOK, rootResp.StatusCode)
+
+	// Child paths like "/unregistered" must return 404 Not Found even when MCP_ENDPOINT_PATH=/
+	unregReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/unregistered", bytes.NewBufferString(initBody))
+	require.NoError(t, err)
+	unregReq.Header.Set("Content-Type", "application/json")
+	unregReq.Header.Set("Accept", "application/json, text/event-stream")
+	unregResp, err := srv.Client().Do(unregReq)
+	require.NoError(t, err)
+	_ = unregResp.Body.Close()
+	assert.Equal(t, http.StatusNotFound, unregResp.StatusCode)
+}

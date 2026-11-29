@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -70,8 +71,10 @@ func newMCPServer(cfg *config.Config, logger *slog.Logger) *mcp.Server {
 			Version: "0.1.0",
 		},
 		&mcp.ServerOptions{
-			Logger:       logger,
-			Capabilities: &mcp.ServerCapabilities{},
+			Logger:             logger,
+			Capabilities:       &mcp.ServerCapabilities{},
+			SubscribeHandler:   func(context.Context, *mcp.SubscribeRequest) error { return nil },
+			UnsubscribeHandler: func(context.Context, *mcp.UnsubscribeRequest) error { return nil },
 		},
 	)
 	mcpServer.AddReceivingMiddleware(middleware.MCPAuthMiddleware(cfg.Minder.AuthToken))
@@ -100,8 +103,10 @@ func newHTTPHandlerWithHeartbeat(
 
 	endpointPath := normalizeEndpointPath(cfg.MCP.EndpointPath)
 	mux := http.NewServeMux()
-	mux.Handle(endpointPath, mcpHandler)
-	if endpointPath != "/" {
+	if endpointPath == "/" {
+		mux.Handle("/{$}", mcpHandler)
+	} else {
+		mux.Handle(endpointPath, mcpHandler)
 		mux.HandleFunc(endpointPath+"/", func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == endpointPath+"/" {
 				mcpHandler.ServeHTTP(w, r)

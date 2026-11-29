@@ -82,32 +82,46 @@ func rejectLocalhostRebinding(w http.ResponseWriter, r *http.Request) bool {
 }
 
 type rpcEnvelope struct {
-	Method string `json:"method"`
+	ID     json.RawMessage `json:"id"`
+	Method string          `json:"method"`
+	Result json.RawMessage `json:"result"`
+	Error  json.RawMessage `json:"error"`
 	Params struct {
-		Meta map[string]any `json:"_meta"`
+		RequestID json.RawMessage `json:"requestId"`
+		Meta      map[string]any  `json:"_meta"`
 	} `json:"params"`
 }
 
-func anyEnvelopeMatches(body []byte, pred func(rpcEnvelope) bool) bool {
+func parseEnvelopes(body []byte) ([]rpcEnvelope, bool) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
-		return false
+		return nil, false
 	}
 	if trimmed[0] == '{' {
 		var env rpcEnvelope
-		if json.Unmarshal(trimmed, &env) == nil {
-			return pred(env)
+		if json.Unmarshal(trimmed, &env) != nil {
+			return nil, false
 		}
-		return false
+		return []rpcEnvelope{env}, true
 	}
 	if trimmed[0] == '[' {
 		var batch []rpcEnvelope
-		if json.Unmarshal(trimmed, &batch) == nil {
-			for _, env := range batch {
-				if pred(env) {
-					return true
-				}
-			}
+		if json.Unmarshal(trimmed, &batch) != nil || len(batch) == 0 {
+			return nil, false
+		}
+		return batch, true
+	}
+	return nil, false
+}
+
+func anyEnvelopeMatches(body []byte, pred func(rpcEnvelope) bool) bool {
+	envs, ok := parseEnvelopes(body)
+	if !ok {
+		return false
+	}
+	for _, env := range envs {
+		if pred(env) {
+			return true
 		}
 	}
 	return false
@@ -134,6 +148,71 @@ func isLegacyInitializePayload(body []byte) bool {
 	return anyEnvelopeMatches(body, func(env rpcEnvelope) bool {
 		return env.Method == "initialize"
 	})
+}
+
+func isJSONRPCResponseOnly(body []byte) bool {
+	envs, ok := parseEnvelopes(body)
+	if !ok {
+		return false
+	}
+	for _, env := range envs {
+		if env.Method != "" || len(bytes.TrimSpace(env.ID)) == 0 {
+			return false
+		}
+		if len(bytes.TrimSpace(env.Result)) == 0 && len(bytes.TrimSpace(env.Error)) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalizeRequestID(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", false
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(trimmed, &s) != nil {
+			return "", false
+		}
+		return "s:" + s, true
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var tok any
+	if err := dec.Decode(&tok); err != nil {
+		return "", false
+	}
+	num, ok := tok.(json.Number)
+	if !ok {
+		return "", false
+	}
+	if i, err := num.Int64(); err == nil {
+		return fmt.Sprintf("n:%d", i), true
+	}
+	return "n:" + num.String(), true
+}
+
+func extractCallAndCancelIDs(body []byte) (callIDs, cancelIDs []string) {
+	envs, ok := parseEnvelopes(body)
+	if !ok {
+		return nil, nil
+	}
+	for _, env := range envs {
+		if env.Method == "notifications/cancelled" && len(bytes.TrimSpace(env.ID)) == 0 {
+			if cid, ok := canonicalizeRequestID(env.Params.RequestID); ok {
+				cancelIDs = append(cancelIDs, cid)
+			}
+			continue
+		}
+		if env.Method != "" {
+			if cid, ok := canonicalizeRequestID(env.ID); ok {
+				callIDs = append(callIDs, cid)
+			}
+		}
+	}
+	return callIDs, cancelIDs
 }
 
 func acceptsEventStream(values []string) bool {
@@ -182,9 +261,15 @@ func (w *initializeSessionHeaderWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
+type activeCallKey struct {
+	sessionKey string
+	requestID  string
+}
+
 // mcpTransportHandler serves both modern sessionless MCP (2026-07-28+) and legacy
 // Mcp-Session-Id clients statelessly across replicas with zero retained idle-session
-// state, 30s GET SSE heartbeats, and immediate gRPC cancellation on HTTP disconnect.
+// state, 30s GET SSE heartbeats, and immediate gRPC cancellation on HTTP disconnect
+// or explicit notifications/cancelled messages.
 type mcpTransportHandler struct {
 	cfg               *config.Config
 	statelessHandler  *mcp.StreamableHTTPHandler
@@ -194,6 +279,10 @@ type mcpTransportHandler struct {
 	openStreams map[string]map[uint64]context.CancelFunc
 	nextStream  uint64
 	pingSeq     atomic.Int64
+
+	callsMu     sync.Mutex
+	activeCalls map[activeCallKey]map[uint64]context.CancelFunc
+	nextCall    uint64
 }
 
 func newMCPTransportHandler(
@@ -220,7 +309,67 @@ func newMCPTransportHandler(
 		statelessHandler:  stateless,
 		heartbeatInterval: heartbeatInterval,
 		openStreams:       make(map[string]map[uint64]context.CancelFunc),
+		activeCalls:       make(map[activeCallKey]map[uint64]context.CancelFunc),
 	}
+}
+
+func (h *mcpTransportHandler) registerActiveCalls(
+	sessionKey string,
+	callIDs []string,
+	cancel context.CancelFunc,
+) uint64 {
+	h.callsMu.Lock()
+	defer h.callsMu.Unlock()
+	h.nextCall++
+	token := h.nextCall
+	for _, cid := range callIDs {
+		key := activeCallKey{sessionKey: sessionKey, requestID: cid}
+		byToken := h.activeCalls[key]
+		if byToken == nil {
+			byToken = make(map[uint64]context.CancelFunc)
+			h.activeCalls[key] = byToken
+		}
+		byToken[token] = cancel
+	}
+	return token
+}
+
+func (h *mcpTransportHandler) unregisterActiveCalls(sessionKey string, callIDs []string, token uint64) {
+	h.callsMu.Lock()
+	defer h.callsMu.Unlock()
+	for _, cid := range callIDs {
+		key := activeCallKey{sessionKey: sessionKey, requestID: cid}
+		byToken, ok := h.activeCalls[key]
+		if !ok {
+			continue
+		}
+		delete(byToken, token)
+		if len(byToken) == 0 {
+			delete(h.activeCalls, key)
+		}
+	}
+}
+
+func (h *mcpTransportHandler) cancelActiveCalls(sessionKey string, cancelIDs []string) {
+	var toCancel []context.CancelFunc
+	h.callsMu.Lock()
+	for _, cid := range cancelIDs {
+		key := activeCallKey{sessionKey: sessionKey, requestID: cid}
+		for _, fn := range h.activeCalls[key] {
+			toCancel = append(toCancel, fn)
+		}
+	}
+	h.callsMu.Unlock()
+
+	for _, fn := range toCancel {
+		fn()
+	}
+}
+
+func (h *mcpTransportHandler) activeCallCount() int {
+	h.callsMu.Lock()
+	defer h.callsMu.Unlock()
+	return len(h.activeCalls)
 }
 
 func (h *mcpTransportHandler) registerOpenStream(sessionID string, cancel context.CancelFunc) uint64 {
@@ -296,39 +445,62 @@ func (h *mcpTransportHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
-func (h *mcpTransportHandler) servePOST(w http.ResponseWriter, r *http.Request) {
-	// Bind MCP handler context cancellation to this HTTP request's lifetime.
-	reqCtx, cancelReq := context.WithCancel(r.Context())
-	defer cancelReq()
+func readBoundedBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	if r.Body == nil {
+		return nil, true
+	}
+	limited := http.MaxBytesReader(w, r.Body, mcp.DefaultMaxRequestBodyBytes)
+	body, err := io.ReadAll(limited)
+	_ = r.Body.Close()
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			http.Error(w, fmt.Sprintf("request body exceeds %d bytes", mbe.Limit), http.StatusRequestEntityTooLarge)
+			return nil, false
+		}
+		http.Error(w, "failed to read body", http.StatusBadRequest)
+		return nil, false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	return body, true
+}
 
-	r = r.Clone(reqCtx)
+func (h *mcpTransportHandler) dispatchPOSTWithTracking(
+	w http.ResponseWriter,
+	r *http.Request,
+	sessionKey string,
+	body []byte,
+) {
+	callCtx, cancelCall := context.WithCancel(r.Context())
+	defer cancelCall()
+
 	r.Header.Del(middleware.InternalRequestIDHeader)
-	internalReqID := middleware.RegisterRequestContext(reqCtx)
+	internalReqID := middleware.RegisterRequestContext(callCtx)
 	defer middleware.UnregisterRequestContext(internalReqID)
 	r.Header.Set(middleware.InternalRequestIDHeader, internalReqID)
 
-	// Read bounded body once so we can inspect protocol/method and replay cleanly.
-	var body []byte
-	if r.Body != nil {
-		limited := http.MaxBytesReader(w, r.Body, mcp.DefaultMaxRequestBodyBytes)
-		var err error
-		body, err = io.ReadAll(limited)
-		_ = r.Body.Close()
-		if err != nil {
-			var mbe *http.MaxBytesError
-			if errors.As(err, &mbe) {
-				http.Error(w, fmt.Sprintf("request body exceeds %d bytes", mbe.Limit), http.StatusRequestEntityTooLarge)
-				return
-			}
-			http.Error(w, "failed to read body", http.StatusBadRequest)
-			return
-		}
-		r.Body = io.NopCloser(bytes.NewReader(body))
+	callIDs, cancelIDs := extractCallAndCancelIDs(body)
+	if len(cancelIDs) > 0 {
+		h.cancelActiveCalls(sessionKey, cancelIDs)
+	}
+	if len(callIDs) > 0 {
+		token := h.registerActiveCalls(sessionKey, callIDs, cancelCall)
+		defer h.unregisterActiveCalls(sessionKey, callIDs, token)
+	}
+
+	h.statelessHandler.ServeHTTP(w, r)
+}
+
+func (h *mcpTransportHandler) servePOST(w http.ResponseWriter, r *http.Request) {
+	r = r.Clone(r.Context())
+	body, ok := readBoundedBody(w, r)
+	if !ok {
+		return
 	}
 
 	// Modern >= 2026-07-28 requests and server/discover run directly via statelessHandler.
 	if isModernOrDiscoverPayload(r.Header, body) {
-		h.statelessHandler.ServeHTTP(w, r)
+		h.dispatchPOSTWithTracking(w, r, "", body)
 		return
 	}
 
@@ -339,20 +511,27 @@ func (h *mcpTransportHandler) servePOST(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		r.Header.Del(mcpSessionIDHeader)
-		h.statelessHandler.ServeHTTP(w, r)
+		h.dispatchPOSTWithTracking(w, r, sessionID, body)
 		return
 	}
 
 	if isLegacyInitializePayload(body) {
+		mintedSessionID := generateSessionID()
 		iw := &initializeSessionHeaderWriter{
 			ResponseWriter: w,
-			sessionID:      generateSessionID(),
+			sessionID:      mintedSessionID,
 		}
-		h.statelessHandler.ServeHTTP(iw, r)
+		h.dispatchPOSTWithTracking(iw, r, mintedSessionID, body)
 		return
 	}
 
-	h.statelessHandler.ServeHTTP(w, r)
+	if isJSONRPCResponseOnly(body) {
+		h.statelessHandler.ServeHTTP(w, r)
+		return
+	}
+
+	// Legacy non-initialize POST without Mcp-Session-Id returns 404 (matching main).
+	http.Error(w, "session not found", http.StatusNotFound)
 }
 
 func (h *mcpTransportHandler) serveGET(w http.ResponseWriter, r *http.Request) {
@@ -363,10 +542,9 @@ func (h *mcpTransportHandler) serveGET(w http.ResponseWriter, r *http.Request) {
 
 	sessionID := r.Header.Get(mcpSessionIDHeader)
 	if sessionID == "" {
-		http.Error(w, "Bad Request: GET requires an Mcp-Session-Id header", http.StatusBadRequest)
-		return
-	}
-	if !isValidSessionIDFormat(sessionID) {
+		// Standalone GET without Mcp-Session-Id opens an ephemeral SSE stream (matching main).
+		sessionID = generateSessionID()
+	} else if !isValidSessionIDFormat(sessionID) {
 		http.Error(w, "session not found", http.StatusNotFound)
 		return
 	}
