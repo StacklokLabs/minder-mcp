@@ -6,7 +6,7 @@ An MCP (Model Context Protocol) server that exposes Minder's read operations via
 
 - Read-only access to Minder resources through MCP tools
 - Supports authentication via HTTP header or environment variable
-- Streaming HTTP transport with heartbeat support
+- Streaming HTTP transport with heartbeat support (stateless `Mcp-Session-Id` operation across replicas; note that while ordinary requests work behind non-sticky load balancers, explicit legacy `notifications/cancelled` requests only cancel in-flight calls on the replica executing the call)
 - **Compliance Dashboard**: Interactive UI served as an MCP resource for MCP Apps-enabled clients
 
 ## Installation
@@ -33,6 +33,7 @@ The server is configured via environment variables:
 | `MINDER_INSECURE` | Allow insecure connections | `false` |
 | `MCP_PORT` | MCP HTTP server port | `8080` |
 | `MCP_ENDPOINT_PATH` | MCP endpoint path | `/mcp` |
+| `MCP_DISABLE_LOCALHOST_PROTECTION` | Disable loopback `Host` header DNS-rebinding check (e.g., for Docker/tunnels) | `false` |
 | `LOG_LEVEL` | logging level | `info` |
 
 ## Authentication

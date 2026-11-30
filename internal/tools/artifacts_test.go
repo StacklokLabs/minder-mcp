@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	minderv1 "github.com/mindersec/minder/pkg/api/protobuf/go/minder/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -17,7 +16,7 @@ func TestListArtifacts(t *testing.T) {
 	tests := []struct {
 		name        string
 		mockSetup   func(*mockMinderClient)
-		params      map[string]any
+		input       listArtifactsInput
 		wantErr     bool
 		errContains string
 		wantInResp  string
@@ -31,7 +30,7 @@ func TestListArtifacts(t *testing.T) {
 					},
 				}
 			},
-			params:     map[string]any{},
+			input:      listArtifactsInput{},
 			wantErr:    false,
 			wantInResp: "my-image",
 		},
@@ -40,7 +39,7 @@ func TestListArtifacts(t *testing.T) {
 			mockSetup: func(m *mockMinderClient) {
 				m.artifacts.listErr = status.Error(codes.PermissionDenied, "no access")
 			},
-			params:      map[string]any{"project_id": "test-project"},
+			input:       listArtifactsInput{ProjectID: "test-project"},
 			wantErr:     true,
 			errContains: "Permission denied",
 		},
@@ -54,10 +53,7 @@ func TestListArtifacts(t *testing.T) {
 			tt.mockSetup(mockClient)
 			tools := newTestTools(mockClient)
 
-			req := mcp.CallToolRequest{}
-			req.Params.Arguments = tt.params
-
-			result, err := tools.listArtifacts(context.Background(), req)
+			result, err := tools.listArtifacts(context.Background(), tt.input)
 			if err != nil {
 				t.Fatalf("listArtifacts() returned Go error: %v", err)
 			}
@@ -89,7 +85,7 @@ func TestGetArtifact(t *testing.T) {
 	tests := []struct {
 		name        string
 		mockSetup   func(*mockMinderClient)
-		params      map[string]any
+		input       getArtifactInput
 		wantErr     bool
 		errContains string
 		wantInResp  string
@@ -101,7 +97,7 @@ func TestGetArtifact(t *testing.T) {
 					Artifact: &minderv1.Artifact{Name: "artifact-by-id"},
 				}
 			},
-			params:     map[string]any{"artifact_id": "art-123"},
+			input:      getArtifactInput{ArtifactID: "art-123"},
 			wantErr:    false,
 			wantInResp: "artifact-by-id",
 		},
@@ -112,14 +108,14 @@ func TestGetArtifact(t *testing.T) {
 					Artifact: &minderv1.Artifact{Name: "artifact-by-name"},
 				}
 			},
-			params:     map[string]any{"name": "artifact-by-name"},
+			input:      getArtifactInput{Name: "artifact-by-name"},
 			wantErr:    false,
 			wantInResp: "artifact-by-name",
 		},
 		{
 			name:        "error when neither ID nor name provided",
 			mockSetup:   func(_ *mockMinderClient) {},
-			params:      map[string]any{},
+			input:       getArtifactInput{},
 			wantErr:     true,
 			errContains: "must be provided",
 		},
@@ -128,7 +124,7 @@ func TestGetArtifact(t *testing.T) {
 			mockSetup: func(m *mockMinderClient) {
 				m.artifacts.getByIDErr = status.Error(codes.NotFound, "not found")
 			},
-			params:      map[string]any{"artifact_id": "nonexistent"},
+			input:       getArtifactInput{ArtifactID: "nonexistent"},
 			wantErr:     true,
 			errContains: "Not found",
 		},
@@ -142,10 +138,7 @@ func TestGetArtifact(t *testing.T) {
 			tt.mockSetup(mockClient)
 			tools := newTestTools(mockClient)
 
-			req := mcp.CallToolRequest{}
-			req.Params.Arguments = tt.params
-
-			result, err := tools.getArtifact(context.Background(), req)
+			result, err := tools.getArtifact(context.Background(), tt.input)
 			if err != nil {
 				t.Fatalf("getArtifact() returned Go error: %v", err)
 			}

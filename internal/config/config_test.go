@@ -37,19 +37,23 @@ func TestLoadWithReader_Defaults(t *testing.T) {
 	if cfg.MCP.EndpointPath != "/mcp" {
 		t.Errorf("EndpointPath = %q, want %q", cfg.MCP.EndpointPath, "/mcp")
 	}
+	if cfg.MCP.DisableLocalhostProtection != false {
+		t.Errorf("DisableLocalhostProtection = %v, want false", cfg.MCP.DisableLocalhostProtection)
+	}
 }
 
 func TestLoadWithReader_CustomValues(t *testing.T) {
 	t.Parallel()
 
 	env := map[string]string{
-		"LOG_LEVEL":          "debug",
-		"MINDER_AUTH_TOKEN":  "test-token",
-		"MINDER_SERVER_HOST": "localhost",
-		"MINDER_SERVER_PORT": "9090",
-		"MINDER_INSECURE":    "true",
-		"MCP_PORT":           "3000",
-		"MCP_ENDPOINT_PATH":  "/api/mcp",
+		"LOG_LEVEL":                        "debug",
+		"MINDER_AUTH_TOKEN":                "test-token",
+		"MINDER_SERVER_HOST":               "localhost",
+		"MINDER_SERVER_PORT":               "9090",
+		"MINDER_INSECURE":                  "true",
+		"MCP_PORT":                         "3000",
+		"MCP_ENDPOINT_PATH":                "/api/mcp",
+		"MCP_DISABLE_LOCALHOST_PROTECTION": "true",
 	}
 
 	cfg := LoadWithReader(mockEnvReader(env))
@@ -74,6 +78,9 @@ func TestLoadWithReader_CustomValues(t *testing.T) {
 	}
 	if cfg.MCP.EndpointPath != "/api/mcp" {
 		t.Errorf("EndpointPath = %q, want %q", cfg.MCP.EndpointPath, "/api/mcp")
+	}
+	if cfg.MCP.DisableLocalhostProtection != true {
+		t.Errorf("DisableLocalhostProtection = %v, want true", cfg.MCP.DisableLocalhostProtection)
 	}
 }
 

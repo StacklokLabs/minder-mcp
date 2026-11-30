@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	minderv1 "github.com/mindersec/minder/pkg/api/protobuf/go/minder/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -17,7 +16,7 @@ func TestListProjects(t *testing.T) {
 	tests := []struct {
 		name        string
 		mockSetup   func(*mockMinderClient)
-		params      map[string]any
+		input       listProjectsInput
 		wantErr     bool
 		errContains string
 		wantInResp  string
@@ -31,7 +30,7 @@ func TestListProjects(t *testing.T) {
 					},
 				}
 			},
-			params:     map[string]any{},
+			input:      listProjectsInput{},
 			wantErr:    false,
 			wantInResp: "root-project",
 		},
@@ -44,7 +43,7 @@ func TestListProjects(t *testing.T) {
 					},
 				}
 			},
-			params:     map[string]any{"project_id": "parent-123"},
+			input:      listProjectsInput{ProjectID: "parent-123"},
 			wantErr:    false,
 			wantInResp: "child-project",
 		},
@@ -53,7 +52,7 @@ func TestListProjects(t *testing.T) {
 			mockSetup: func(m *mockMinderClient) {
 				m.projects.listErr = status.Error(codes.Unauthenticated, "invalid token")
 			},
-			params:      map[string]any{},
+			input:       listProjectsInput{},
 			wantErr:     true,
 			errContains: "Authentication required",
 		},
@@ -62,7 +61,7 @@ func TestListProjects(t *testing.T) {
 			mockSetup: func(m *mockMinderClient) {
 				m.projects.listChildErr = status.Error(codes.NotFound, "parent not found")
 			},
-			params:      map[string]any{"project_id": "missing-parent"},
+			input:       listProjectsInput{ProjectID: "missing-parent"},
 			wantErr:     true,
 			errContains: "Not found",
 		},
@@ -76,10 +75,7 @@ func TestListProjects(t *testing.T) {
 			tt.mockSetup(mockClient)
 			tools := newTestTools(mockClient)
 
-			req := mcp.CallToolRequest{}
-			req.Params.Arguments = tt.params
-
-			result, err := tools.listProjects(context.Background(), req)
+			result, err := tools.listProjects(context.Background(), tt.input)
 			if err != nil {
 				t.Fatalf("listProjects() returned Go error: %v", err)
 			}

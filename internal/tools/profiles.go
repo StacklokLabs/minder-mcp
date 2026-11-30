@@ -3,14 +3,25 @@ package tools
 import (
 	"context"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	minderv1 "github.com/mindersec/minder/pkg/api/protobuf/go/minder/v1"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func (t *Tools) listProfiles(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+type listProfilesInput struct {
+	ProjectID   string `json:"project_id,omitempty"`
+	LabelFilter string `json:"label_filter,omitempty"`
+}
+
+type getProfileInput struct {
+	ProfileID string `json:"profile_id,omitempty"`
+	Name      string `json:"name,omitempty"`
+	ProjectID string `json:"project_id,omitempty"`
+}
+
+func (t *Tools) listProfiles(ctx context.Context, input listProfilesInput) (*mcp.CallToolResult, error) {
 	client, err := t.getClient(ctx)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return newToolResultError(err.Error()), nil
 	}
 	defer func() { _ = client.Close() }()
 
@@ -18,8 +29,8 @@ func (t *Tools) listProfiles(ctx context.Context, req mcp.CallToolRequest) (*mcp
 		return errResult, nil
 	}
 
-	projectID := req.GetString(paramProjectID, "")
-	labelFilter := req.GetString("label_filter", "")
+	projectID := input.ProjectID
+	labelFilter := input.LabelFilter
 
 	// Use multi-project aggregation when no project_id specified
 	profiles, err := forEachProject(ctx, client, projectID, func(ctx context.Context, projID string) ([]*minderv1.Profile, error) {
@@ -38,27 +49,27 @@ func (t *Tools) listProfiles(ctx context.Context, req mcp.CallToolRequest) (*mcp
 		return resp.Profiles, nil
 	})
 	if err != nil {
-		return mcp.NewToolResultError(MapGRPCError(err)), nil
+		return newToolResultError(MapGRPCError(err)), nil
 	}
 
 	return marshalResult(profiles)
 }
 
-func (t *Tools) getProfile(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	profileID := req.GetString("profile_id", "")
-	name := req.GetString(paramName, "")
-	projectID := req.GetString(paramProjectID, "")
+func (t *Tools) getProfile(ctx context.Context, input getProfileInput) (*mcp.CallToolResult, error) {
+	profileID := input.ProfileID
+	name := input.Name
+	projectID := input.ProjectID
 
 	// Validate parameters
-	if errMsg := ValidateLookupParams(profileID, name, "profile_id", paramName, map[string]string{
+	if errMsg := ValidateLookupParams(profileID, name, paramProfileID, paramName, map[string]string{
 		paramProjectID: projectID,
 	}); errMsg != "" {
-		return mcp.NewToolResultError(errMsg), nil
+		return newToolResultError(errMsg), nil
 	}
 
 	client, err := t.getClient(ctx)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return newToolResultError(err.Error()), nil
 	}
 	defer func() { _ = client.Close() }()
 
@@ -74,7 +85,7 @@ func (t *Tools) getProfile(ctx context.Context, req mcp.CallToolRequest) (*mcp.C
 			Id: profileID,
 		})
 		if err != nil {
-			return mcp.NewToolResultError(MapGRPCError(err)), nil
+			return newToolResultError(MapGRPCError(err)), nil
 		}
 		profile = resp.Profile
 	} else {
@@ -92,28 +103,28 @@ func (t *Tools) getProfile(ctx context.Context, req mcp.CallToolRequest) (*mcp.C
 			return resp.Profile, nil
 		})
 		if err != nil {
-			return mcp.NewToolResultError(MapGRPCError(err)), nil
+			return newToolResultError(MapGRPCError(err)), nil
 		}
 	}
 
 	return marshalResult(profile)
 }
 
-func (t *Tools) getProfileStatus(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	profileID := req.GetString("profile_id", "")
-	name := req.GetString(paramName, "")
-	projectID := req.GetString(paramProjectID, "")
+func (t *Tools) getProfileStatus(ctx context.Context, input getProfileInput) (*mcp.CallToolResult, error) {
+	profileID := input.ProfileID
+	name := input.Name
+	projectID := input.ProjectID
 
 	// Validate parameters
-	if errMsg := ValidateLookupParams(profileID, name, "profile_id", paramName, map[string]string{
+	if errMsg := ValidateLookupParams(profileID, name, paramProfileID, paramName, map[string]string{
 		paramProjectID: projectID,
 	}); errMsg != "" {
-		return mcp.NewToolResultError(errMsg), nil
+		return newToolResultError(errMsg), nil
 	}
 
 	client, err := t.getClient(ctx)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return newToolResultError(err.Error()), nil
 	}
 	defer func() { _ = client.Close() }()
 
@@ -128,7 +139,7 @@ func (t *Tools) getProfileStatus(ctx context.Context, req mcp.CallToolRequest) (
 			All: true, // Always request detailed per-rule evaluation results
 		})
 		if err != nil {
-			return mcp.NewToolResultError(MapGRPCError(err)), nil
+			return newToolResultError(MapGRPCError(err)), nil
 		}
 		return marshalResult(resp)
 	}
@@ -146,7 +157,7 @@ func (t *Tools) getProfileStatus(ctx context.Context, req mcp.CallToolRequest) (
 			})
 		})
 	if err != nil {
-		return mcp.NewToolResultError(MapGRPCError(err)), nil
+		return newToolResultError(MapGRPCError(err)), nil
 	}
 
 	return marshalResult(resp)

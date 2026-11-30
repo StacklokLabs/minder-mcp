@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	minderv1 "github.com/mindersec/minder/pkg/api/protobuf/go/minder/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -17,7 +16,7 @@ func TestListRepositories(t *testing.T) {
 	tests := []struct {
 		name        string
 		mockSetup   func(*mockMinderClient)
-		params      map[string]any
+		input       listRepositoriesInput
 		wantErr     bool
 		errContains string
 		wantInResp  string
@@ -31,7 +30,7 @@ func TestListRepositories(t *testing.T) {
 					},
 				}
 			},
-			params:     map[string]any{},
+			input:      listRepositoriesInput{},
 			wantErr:    false,
 			wantInResp: "test-repo",
 		},
@@ -46,7 +45,7 @@ func TestListRepositories(t *testing.T) {
 				}
 			},
 			// Note: pagination only works when project_id is specified (single-project mode)
-			params:     map[string]any{"project_id": "test-project", "limit": 10},
+			input:      listRepositoriesInput{ProjectID: "test-project", Limit: 10},
 			wantErr:    false,
 			wantInResp: "next_cursor",
 		},
@@ -55,7 +54,7 @@ func TestListRepositories(t *testing.T) {
 			mockSetup: func(m *mockMinderClient) {
 				m.repositories.listErr = status.Error(codes.Unavailable, "service down")
 			},
-			params:      map[string]any{"project_id": "test-project"},
+			input:       listRepositoriesInput{ProjectID: "test-project"},
 			wantErr:     true,
 			errContains: "unavailable",
 		},
@@ -69,10 +68,7 @@ func TestListRepositories(t *testing.T) {
 			tt.mockSetup(mockClient)
 			tools := newTestTools(mockClient)
 
-			req := mcp.CallToolRequest{}
-			req.Params.Arguments = tt.params
-
-			result, err := tools.listRepositories(context.Background(), req)
+			result, err := tools.listRepositories(context.Background(), tt.input)
 			if err != nil {
 				t.Fatalf("listRepositories() returned Go error: %v", err)
 			}
@@ -104,7 +100,7 @@ func TestGetRepository(t *testing.T) {
 	tests := []struct {
 		name        string
 		mockSetup   func(*mockMinderClient)
-		params      map[string]any
+		input       getRepositoryInput
 		wantErr     bool
 		errContains string
 		wantInResp  string
@@ -116,7 +112,7 @@ func TestGetRepository(t *testing.T) {
 					Repository: &minderv1.Repository{Name: "my-repo", Owner: "my-owner"},
 				}
 			},
-			params:     map[string]any{"repository_id": "repo-123"},
+			input:      getRepositoryInput{RepositoryID: "repo-123"},
 			wantErr:    false,
 			wantInResp: "my-repo",
 		},
@@ -127,21 +123,21 @@ func TestGetRepository(t *testing.T) {
 					Repository: &minderv1.Repository{Name: "named-repo", Owner: "named-owner"},
 				}
 			},
-			params:     map[string]any{"owner": "named-owner", "name": "named-repo"},
+			input:      getRepositoryInput{Owner: "named-owner", Name: "named-repo"},
 			wantErr:    false,
 			wantInResp: "named-repo",
 		},
 		{
 			name:        "error when neither ID nor owner/name provided",
 			mockSetup:   func(_ *mockMinderClient) {},
-			params:      map[string]any{},
+			input:       getRepositoryInput{},
 			wantErr:     true,
 			errContains: "must be provided",
 		},
 		{
 			name:        "error when only owner provided",
 			mockSetup:   func(_ *mockMinderClient) {},
-			params:      map[string]any{"owner": "some-owner"},
+			input:       getRepositoryInput{Owner: "some-owner"},
 			wantErr:     true,
 			errContains: "both owner and name",
 		},
@@ -150,7 +146,7 @@ func TestGetRepository(t *testing.T) {
 			mockSetup: func(m *mockMinderClient) {
 				m.repositories.getByIDErr = status.Error(codes.NotFound, "repo not found")
 			},
-			params:      map[string]any{"repository_id": "nonexistent"},
+			input:       getRepositoryInput{RepositoryID: "nonexistent"},
 			wantErr:     true,
 			errContains: "Not found",
 		},
@@ -164,10 +160,7 @@ func TestGetRepository(t *testing.T) {
 			tt.mockSetup(mockClient)
 			tools := newTestTools(mockClient)
 
-			req := mcp.CallToolRequest{}
-			req.Params.Arguments = tt.params
-
-			result, err := tools.getRepository(context.Background(), req)
+			result, err := tools.getRepository(context.Background(), tt.input)
 			if err != nil {
 				t.Fatalf("getRepository() returned Go error: %v", err)
 			}

@@ -32,8 +32,9 @@ type MinderConfig struct {
 
 // MCPConfig holds MCP server configuration.
 type MCPConfig struct {
-	Port         int
-	EndpointPath string
+	Port                       int
+	EndpointPath               string
+	DisableLocalhostProtection bool
 }
 
 // Load reads configuration from environment variables using the default OS reader.
@@ -52,8 +53,9 @@ func LoadWithReader(getEnv EnvReader) *Config {
 			Insecure:  getEnvBool(getEnv, "MINDER_INSECURE", false),
 		},
 		MCP: MCPConfig{
-			Port:         getEnvInt(getEnv, "MCP_PORT", 8080),
-			EndpointPath: getEnvDefault(getEnv, "MCP_ENDPOINT_PATH", "/mcp"),
+			Port:                       getEnvInt(getEnv, "MCP_PORT", 8080),
+			EndpointPath:               getEnvDefault(getEnv, "MCP_ENDPOINT_PATH", "/mcp"),
+			DisableLocalhostProtection: getEnvBool(getEnv, "MCP_DISABLE_LOCALHOST_PROTECTION", false),
 		},
 	}
 }

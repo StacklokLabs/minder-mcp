@@ -7,8 +7,7 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/mark3labs/mcp-go/mcp"
-	"github.com/mark3labs/mcp-go/server"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const (
@@ -33,24 +32,23 @@ func New(logger *slog.Logger) *Resources {
 }
 
 // Register registers all MCP resources with the server.
-func (r *Resources) Register(s *server.MCPServer) {
+func (r *Resources) Register(s *mcp.Server) {
 	// Compliance Dashboard resource
 	s.AddResource(
-		mcp.NewResource(
-			DashboardURI,
-			"Compliance Dashboard",
-			mcp.WithResourceDescription(
-				"Interactive compliance status dashboard showing real-time "+
-					"compliance across repositories with drill-down capabilities"),
-			mcp.WithMIMEType(DashboardMIMEType),
-		),
+		&mcp.Resource{
+			URI:  DashboardURI,
+			Name: "Compliance Dashboard",
+			Description: "Interactive compliance status dashboard showing real-time " +
+				"compliance across repositories with drill-down capabilities",
+			MIMEType: DashboardMIMEType,
+		},
 		r.wrapHandler(DashboardURI, r.serveDashboardHTML),
 	)
 }
 
 // wrapHandler wraps a resource handler with debug logging.
-func (r *Resources) wrapHandler(uri string, handler server.ResourceHandlerFunc) server.ResourceHandlerFunc {
-	return func(ctx context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+func (r *Resources) wrapHandler(uri string, handler mcp.ResourceHandler) mcp.ResourceHandler {
+	return func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		start := time.Now()
 		r.logger.DebugContext(ctx, "resource requested", "uri", uri)
 		result, err := handler(ctx, req)
@@ -66,15 +64,17 @@ func (r *Resources) wrapHandler(uri string, handler server.ResourceHandlerFunc) 
 }
 
 // serveDashboardHTML serves the embedded compliance dashboard HTML.
-func (*Resources) serveDashboardHTML(_ context.Context, _ mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+func (*Resources) serveDashboardHTML(_ context.Context, _ *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 	if dashboardHTML == "" {
 		return nil, fmt.Errorf("dashboard HTML content is empty - ensure dist/index.html was built before compiling")
 	}
-	return []mcp.ResourceContents{
-		mcp.TextResourceContents{
-			URI:      DashboardURI,
-			MIMEType: DashboardMIMEType,
-			Text:     dashboardHTML,
+	return &mcp.ReadResourceResult{
+		Contents: []*mcp.ResourceContents{
+			{
+				URI:      DashboardURI,
+				MIMEType: DashboardMIMEType,
+				Text:     dashboardHTML,
+			},
 		},
 	}, nil
 }

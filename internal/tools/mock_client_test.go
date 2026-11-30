@@ -231,8 +231,13 @@ type mockEvalResultsService struct {
 	minderv1.EvalResultsServiceClient
 	listResp *minderv1.ListEvaluationHistoryResponse
 	listErr  error
+	listReq  *minderv1.ListEvaluationHistoryRequest
 }
 
-func (m *mockEvalResultsService) ListEvaluationHistory(_ context.Context, _ *minderv1.ListEvaluationHistoryRequest, _ ...grpc.CallOption) (*minderv1.ListEvaluationHistoryResponse, error) {
+func (m *mockEvalResultsService) ListEvaluationHistory(_ context.Context, req *minderv1.ListEvaluationHistoryRequest, _ ...grpc.CallOption) (*minderv1.ListEvaluationHistoryResponse, error) {
+	m.listReq = req
+	if m.listResp == nil && m.listErr == nil {
+		return &minderv1.ListEvaluationHistoryResponse{}, nil
+	}
 	return m.listResp, m.listErr
 }

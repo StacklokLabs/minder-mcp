@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -75,9 +75,9 @@ func TestMarshalResult(t *testing.T) {
 				if len(result.Content) == 0 {
 					t.Fatal("result has no content")
 				}
-				textContent, ok := mcp.AsTextContent(result.Content[0])
+				textContent, ok := result.Content[0].(*mcp.TextContent)
 				if !ok {
-					t.Fatalf("content is not TextContent, got %T", result.Content[0])
+					t.Fatalf("content is not *mcp.TextContent, got %T", result.Content[0])
 				}
 				if !strings.Contains(textContent.Text, tt.wantJSON) {
 					t.Errorf("JSON output %q does not contain %q", textContent.Text, tt.wantJSON)
@@ -287,7 +287,7 @@ func TestCheckHealth(t *testing.T) {
 				}
 				// Check error message content
 				if len(result.Content) > 0 {
-					textContent, ok := mcp.AsTextContent(result.Content[0])
+					textContent, ok := result.Content[0].(*mcp.TextContent)
 					if ok && !strings.Contains(textContent.Text, tt.wantContains) {
 						t.Errorf("error message %q does not contain %q", textContent.Text, tt.wantContains)
 					}

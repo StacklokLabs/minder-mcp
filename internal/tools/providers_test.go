@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	minderv1 "github.com/mindersec/minder/pkg/api/protobuf/go/minder/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -17,7 +16,7 @@ func TestListProviders(t *testing.T) {
 	tests := []struct {
 		name        string
 		mockSetup   func(*mockMinderClient)
-		params      map[string]any
+		input       listProvidersInput
 		wantErr     bool
 		errContains string
 		wantInResp  string
@@ -31,7 +30,7 @@ func TestListProviders(t *testing.T) {
 					},
 				}
 			},
-			params:     map[string]any{},
+			input:      listProvidersInput{},
 			wantErr:    false,
 			wantInResp: "github",
 		},
@@ -45,7 +44,7 @@ func TestListProviders(t *testing.T) {
 					Cursor: "next-cursor",
 				}
 			},
-			params:     map[string]any{"limit": 10},
+			input:      listProvidersInput{Limit: 10},
 			wantErr:    false,
 			wantInResp: "has_more",
 		},
@@ -54,7 +53,7 @@ func TestListProviders(t *testing.T) {
 			mockSetup: func(m *mockMinderClient) {
 				m.providers.listErr = status.Error(codes.Internal, "internal error")
 			},
-			params:      map[string]any{"project_id": "test-project"},
+			input:       listProvidersInput{ProjectID: "test-project"},
 			wantErr:     true,
 			errContains: "Internal server error",
 		},
@@ -68,10 +67,7 @@ func TestListProviders(t *testing.T) {
 			tt.mockSetup(mockClient)
 			tools := newTestTools(mockClient)
 
-			req := mcp.CallToolRequest{}
-			req.Params.Arguments = tt.params
-
-			result, err := tools.listProviders(context.Background(), req)
+			result, err := tools.listProviders(context.Background(), tt.input)
 			if err != nil {
 				t.Fatalf("listProviders() returned Go error: %v", err)
 			}
@@ -103,7 +99,7 @@ func TestGetProvider(t *testing.T) {
 	tests := []struct {
 		name        string
 		mockSetup   func(*mockMinderClient)
-		params      map[string]any
+		input       getProviderInput
 		wantErr     bool
 		errContains string
 		wantInResp  string
@@ -115,14 +111,14 @@ func TestGetProvider(t *testing.T) {
 					Provider: &minderv1.Provider{Name: "github"},
 				}
 			},
-			params:     map[string]any{"name": "github"},
+			input:      getProviderInput{Name: "github"},
 			wantErr:    false,
 			wantInResp: "github",
 		},
 		{
 			name:        "error when name not provided",
 			mockSetup:   func(_ *mockMinderClient) {},
-			params:      map[string]any{},
+			input:       getProviderInput{},
 			wantErr:     true,
 			errContains: "name is required",
 		},
@@ -131,7 +127,7 @@ func TestGetProvider(t *testing.T) {
 			mockSetup: func(m *mockMinderClient) {
 				m.providers.getErr = status.Error(codes.NotFound, "provider not found")
 			},
-			params:      map[string]any{"name": "nonexistent"},
+			input:       getProviderInput{Name: "nonexistent"},
 			wantErr:     true,
 			errContains: "Not found",
 		},
@@ -145,10 +141,7 @@ func TestGetProvider(t *testing.T) {
 			tt.mockSetup(mockClient)
 			tools := newTestTools(mockClient)
 
-			req := mcp.CallToolRequest{}
-			req.Params.Arguments = tt.params
-
-			result, err := tools.getProvider(context.Background(), req)
+			result, err := tools.getProvider(context.Background(), tt.input)
 			if err != nil {
 				t.Fatalf("getProvider() returned Go error: %v", err)
 			}
