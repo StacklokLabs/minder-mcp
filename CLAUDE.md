@@ -2,7 +2,9 @@
 
 ## Project Overview
 
-MCP server exposing Minder's read-only operations via streaming HTTP transport. This server allows LLM-based tools to interact with Minder for security policy management, repository monitoring, and compliance evaluation.
+MCP server exposing Minder's read-only operations via Streamable HTTP (default) and stdio (`--stdio` / `MCP_STDIO`) transports. This server allows LLM-based tools to interact with Minder for security policy management, repository monitoring, and compliance evaluation.
+
+When running with `--stdio`, `MINDER_AUTH_TOKEN` is required and all logs/diagnostics must be written strictly to `stderr` so `stdout` carries only MCP JSON-RPC frames.
 
 ## Build & Test Commands
 

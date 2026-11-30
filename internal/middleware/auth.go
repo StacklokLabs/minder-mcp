@@ -123,44 +123,124 @@ func extractPerCallContext(req mcp.Request) context.Context {
 	return nil
 }
 
+// InflightTracker tracks active MCP requests and coordinates clean shutdown draining.
+type InflightTracker struct {
+	mu      sync.Mutex
+	active  int
+	closing bool
+	drained chan struct{}
+}
+
+// NewInflightTracker creates a new InflightTracker.
+func NewInflightTracker() *InflightTracker {
+	ch := make(chan struct{})
+	close(ch)
+	return &InflightTracker{drained: ch}
+}
+
+// Acquire records a newly started request unless shutdown has begun.
+func (t *InflightTracker) Acquire() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closing {
+		return false
+	}
+	if t.active == 0 {
+		t.drained = make(chan struct{})
+	}
+	t.active++
+	return true
+}
+
+// Release records completion of an active request.
+func (t *InflightTracker) Release() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.active--
+	if t.active == 0 {
+		close(t.drained)
+	}
+}
+
+// CloseAndWait prevents new requests from starting and blocks until all active requests finish.
+func (t *InflightTracker) CloseAndWait() {
+	t.mu.Lock()
+	t.closing = true
+	ch := t.drained
+	t.mu.Unlock()
+	<-ch
+}
+
+func bindHTTPRequestContext(ctx context.Context, req mcp.Request) (context.Context, context.CancelFunc) {
+	targetCtx := extractPerCallContext(req)
+	if targetCtx == nil && req != nil {
+		if extra := req.GetExtra(); extra != nil {
+			if reqID := extra.Header.Get(InternalRequestIDHeader); reqID != "" {
+				if httpCtx, ok := lookupRequestContext(reqID); ok {
+					targetCtx = httpCtx
+				}
+			}
+		}
+	}
+	if targetCtx != nil {
+		return mergeCancelContext(ctx, targetCtx)
+	}
+	return ctx, func() {}
+}
+
+func resolveRequestToken(ctx context.Context, req mcp.Request, fallbackToken string) (string, string) {
+	if req != nil {
+		if extra := req.GetExtra(); extra != nil {
+			if headerToken := ExtractBearerToken(extra.Header); headerToken != "" {
+				return headerToken, "header"
+			}
+		}
+	}
+	if existing := TokenFromContext(ctx); existing != "" {
+		return existing, "context"
+	}
+	return fallbackToken, "config"
+}
+
 // MCPAuthMiddleware returns MCP receiving middleware that resolves the authentication
 // token for each incoming request from the HTTP Authorization header, existing context,
 // or configured fallback token, and propagates per-call or HTTP disconnect cancellation.
 func MCPAuthMiddleware(fallbackToken string) mcp.Middleware {
+	return MCPAuthMiddlewareWithShutdown(context.Background(), fallbackToken, nil)
+}
+
+// MCPAuthMiddlewareWithShutdown behaves like MCPAuthMiddleware while also propagating
+// cancellation from shutdownCtx into every incoming request context and tracking
+// in-flight requests in tracker (if non-nil).
+func MCPAuthMiddlewareWithShutdown(
+	shutdownCtx context.Context,
+	fallbackToken string,
+	tracker *InflightTracker,
+) mcp.Middleware {
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			var token, source string
-			targetCtx := extractPerCallContext(req)
-			if req != nil {
-				if extra := req.GetExtra(); extra != nil {
-					if targetCtx == nil {
-						if reqID := extra.Header.Get(InternalRequestIDHeader); reqID != "" {
-							if httpCtx, ok := lookupRequestContext(reqID); ok {
-								targetCtx = httpCtx
-							}
-						}
-					}
-					if headerToken := ExtractBearerToken(extra.Header); headerToken != "" {
-						token = headerToken
-						source = "header"
-					}
+			if shutdownCtx != nil {
+				if err := shutdownCtx.Err(); err != nil {
+					return nil, err
 				}
 			}
-			if targetCtx != nil {
-				var cancel context.CancelFunc
-				ctx, cancel = mergeCancelContext(ctx, targetCtx)
-				defer cancel()
-			}
-			if token == "" {
-				if existing := TokenFromContext(ctx); existing != "" {
-					token = existing
-					source = "context"
+			if tracker != nil {
+				if !tracker.Acquire() {
+					return nil, context.Canceled
 				}
+				defer tracker.Release()
 			}
-			if token == "" {
-				token = fallbackToken
-				source = "config"
+			if shutdownCtx != nil {
+				var cancelShutdown context.CancelFunc
+				ctx, cancelShutdown = mergeCancelContext(ctx, shutdownCtx)
+				defer cancelShutdown()
 			}
+
+			var cancelHTTP context.CancelFunc
+			ctx, cancelHTTP = bindHTTPRequestContext(ctx, req)
+			defer cancelHTTP()
+
+			token, source := resolveRequestToken(ctx, req, fallbackToken)
 			//nolint:gosec // G706 - source is a string literal, not user input
 			slog.DebugContext(ctx, "auth context", "has_token", token != "", "source", source)
 			return next(ContextWithToken(ctx, token), method, req)

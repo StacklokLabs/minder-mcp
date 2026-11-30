@@ -5,13 +5,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -21,8 +27,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/stacklok/minder-mcp/internal/config"
+	"github.com/stacklok/minder-mcp/internal/middleware"
 	"github.com/stacklok/minder-mcp/internal/resources"
 	"github.com/stacklok/minder-mcp/internal/tools"
 )
@@ -1957,7 +1967,9 @@ func TestHTTPHandlerDuplicateInFlightRequestIDRejected(t *testing.T) {
 	// 4. Release first id=7 call on sessionA; once completed, reusing id=7 on sessionA must succeed
 	close(healthSrv.release)
 	assert.Equal(t, http.StatusOK, <-firstCallDone)
-	assert.Equal(t, 0, transportHandler.activeCallCount())
+	assert.Eventually(t, func() bool {
+		return transportHandler.activeCallCount() == 0
+	}, time.Second, time.Millisecond)
 
 	reuseReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(dupBody))
 	require.NoError(t, err)
@@ -2241,4 +2253,1003 @@ func TestHTTPHandlerInvalidCancelNotificationsIgnored(t *testing.T) {
 
 	<-callDone
 	assert.Equal(t, 0, transportHandler.activeCallCount())
+}
+
+func TestParseFlags(t *testing.T) {
+	t.Parallel()
+
+	t.Run("defaults to HTTP when no flags and MCP_STDIO unset", func(t *testing.T) {
+		t.Parallel()
+		cfg := &config.Config{}
+		var stderr bytes.Buffer
+		require.NoError(t, parseFlags(nil, cfg, &stderr))
+		assert.False(t, cfg.MCP.Stdio)
+		assert.Empty(t, stderr.String())
+	})
+
+	t.Run("enables stdio when --stdio passed", func(t *testing.T) {
+		t.Parallel()
+		cfg := &config.Config{}
+		var stderr bytes.Buffer
+		require.NoError(t, parseFlags([]string{"--stdio"}, cfg, &stderr))
+		assert.True(t, cfg.MCP.Stdio)
+		assert.Empty(t, stderr.String())
+	})
+
+	t.Run("preserves MCP_STDIO=true when flag omitted", func(t *testing.T) {
+		t.Parallel()
+		cfg := &config.Config{MCP: config.MCPConfig{Stdio: true}}
+		var stderr bytes.Buffer
+		require.NoError(t, parseFlags(nil, cfg, &stderr))
+		assert.True(t, cfg.MCP.Stdio)
+	})
+
+	t.Run("explicit --stdio=false overrides MCP_STDIO=true", func(t *testing.T) {
+		t.Parallel()
+		cfg := &config.Config{MCP: config.MCPConfig{Stdio: true}}
+		var stderr bytes.Buffer
+		require.NoError(t, parseFlags([]string{"--stdio=false"}, cfg, &stderr))
+		assert.False(t, cfg.MCP.Stdio)
+	})
+
+	t.Run("--help returns ErrHelp and writes usage to stderr", func(t *testing.T) {
+		t.Parallel()
+		cfg := &config.Config{}
+		var stderr bytes.Buffer
+		err := parseFlags([]string{"--help"}, cfg, &stderr)
+		assert.ErrorIs(t, err, flag.ErrHelp)
+		assert.Contains(t, stderr.String(), "-stdio")
+	})
+
+	t.Run("unknown flag fails and writes to stderr", func(t *testing.T) {
+		t.Parallel()
+		cfg := &config.Config{}
+		var stderr bytes.Buffer
+		err := parseFlags([]string{"--bogus"}, cfg, &stderr)
+		require.Error(t, err)
+		assert.Contains(t, stderr.String(), "flag provided but not defined")
+	})
+
+	t.Run("unexpected positional argument fails and writes to stderr", func(t *testing.T) {
+		t.Parallel()
+		cfg := &config.Config{}
+		var stderr bytes.Buffer
+		err := parseFlags([]string{"extra-arg"}, cfg, &stderr)
+		require.Error(t, err)
+		assert.Contains(t, stderr.String(), "unexpected positional arguments: extra-arg")
+	})
+}
+
+func TestRunExitCodes(t *testing.T) {
+	t.Run("help exits 0 and writes to stderr", func(t *testing.T) {
+		var stderr bytes.Buffer
+		code := run([]string{"--help"}, &stderr)
+		assert.Equal(t, 0, code)
+		assert.Contains(t, stderr.String(), "-stdio")
+	})
+
+	t.Run("unknown flag exits 2", func(t *testing.T) {
+		var stderr bytes.Buffer
+		code := run([]string{"--unknown-flag"}, &stderr)
+		assert.Equal(t, 2, code)
+		assert.NotEmpty(t, stderr.String())
+	})
+
+	t.Run("stdio without MINDER_AUTH_TOKEN exits 1 with clear error", func(t *testing.T) {
+		t.Setenv("MINDER_SERVER_HOST", "localhost")
+		t.Setenv("MINDER_AUTH_TOKEN", "")
+		t.Setenv("MCP_STDIO", "")
+
+		var stderr bytes.Buffer
+		code := run([]string{"--stdio"}, &stderr)
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr.String(), "MINDER_AUTH_TOKEN is required when running with --stdio")
+	})
+}
+
+func TestRunStdioCancellation(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := &config.Config{
+		Minder: config.MinderConfig{
+			AuthToken: "test-token",
+			Host:      "localhost",
+			Port:      443,
+		},
+		MCP: config.MCPConfig{Stdio: true},
+	}
+
+	tracker := middleware.NewInflightTracker()
+	mcpServer := newMCPServerWithShutdown(ctx, cfg, logger, tracker)
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runStdio(ctx, mcpServer, serverTransport, tracker)
+	}()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "mem-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	require.NoError(t, err)
+	defer func() { _ = session.Close() }()
+
+	cancel()
+	require.NoError(t, <-errCh)
+}
+
+var (
+	sharedBinOnce sync.Once
+	sharedBinDir  string
+	sharedBinPath string
+	sharedBinErr  error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if sharedBinDir != "" {
+		_ = os.RemoveAll(sharedBinDir)
+	}
+	os.Exit(code)
+}
+
+func sharedTestBinary(t *testing.T) string {
+	t.Helper()
+	sharedBinOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "minder-mcp-test-bin-*")
+		if err != nil {
+			sharedBinErr = err
+			return
+		}
+		sharedBinDir = dir
+		bin := filepath.Join(dir, "minder-mcp")
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "go", "build", "-o", bin, ".").CombinedOutput()
+		if err != nil {
+			sharedBinErr = fmt.Errorf("go build failed: %w: %s", err, string(out))
+			return
+		}
+		sharedBinPath = bin
+	})
+	require.NoError(t, sharedBinErr)
+	return sharedBinPath
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type fakeMinderGRPCServer struct {
+	minderv1.UnimplementedHealthServiceServer
+	minderv1.UnimplementedProjectsServiceServer
+	expectedAuth string
+}
+
+func (*fakeMinderGRPCServer) CheckHealth(
+	_ context.Context,
+	_ *minderv1.CheckHealthRequest,
+) (*minderv1.CheckHealthResponse, error) {
+	return &minderv1.CheckHealthResponse{Status: "OK"}, nil
+}
+
+func (s *fakeMinderGRPCServer) ListProjects(
+	ctx context.Context,
+	_ *minderv1.ListProjectsRequest,
+) (*minderv1.ListProjectsResponse, error) {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return nil, status.Error(codes.Unauthenticated, "missing metadata")
+	}
+	authVals := md.Get("authorization")
+	if len(authVals) != 1 || authVals[0] != s.expectedAuth {
+		return nil, status.Errorf(codes.Unauthenticated, "unexpected auth header: %v", authVals)
+	}
+	return &minderv1.ListProjectsResponse{
+		Projects: []*minderv1.Project{
+			{
+				ProjectId: "proj-stdio-123",
+				Name:      "stdio-verified-project",
+			},
+		},
+	}, nil
+}
+
+func TestStdioSubprocessEndToEnd(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	tokenObj := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub": "stdio-test-user",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	validJWT, err := tokenObj.SignedString([]byte("test-signing-secret"))
+	require.NoError(t, err)
+
+	// Start an in-process Minder gRPC server on an ephemeral loopback port
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = lis.Close() }()
+
+	grpcSrv := grpc.NewServer()
+	fakeSvc := &fakeMinderGRPCServer{expectedAuth: "Bearer " + validJWT}
+	minderv1.RegisterHealthServiceServer(grpcSrv, fakeSvc)
+	minderv1.RegisterProjectsServiceServer(grpcSrv, fakeSvc)
+	go func() {
+		_ = grpcSrv.Serve(lis)
+	}()
+	defer grpcSrv.Stop()
+
+	grpcPort := lis.Addr().(*net.TCPAddr).Port
+	binPath := sharedTestBinary(t)
+
+	// Run minder-mcp --stdio via CommandTransport; non-JSON-RPC output on stdout would break framing
+	var stderrBuf syncBuffer
+	cmd := exec.Command(binPath, "--stdio")
+	cmd.Stderr = &stderrBuf
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"MINDER_SERVER_HOST=127.0.0.1",
+		fmt.Sprintf("MINDER_SERVER_PORT=%d", grpcPort),
+		"MINDER_INSECURE=true",
+		"MINDER_AUTH_TOKEN=" + validJWT,
+		"LOG_LEVEL=info",
+	}
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "stdio-e2e-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
+	require.NoError(t, err, "failed to connect over stdio; stderr: %s", stderrBuf.String())
+
+	// 1. Verify initialize result and server capabilities
+	initRes := session.InitializeResult()
+	require.NotNil(t, initRes)
+	require.NotNil(t, initRes.ServerInfo)
+	assert.Equal(t, "minder-mcp", initRes.ServerInfo.Name)
+	require.NotNil(t, initRes.Capabilities)
+	//nolint:staticcheck // SA1019 - verifying go-sdk's default deprecated logging capability is suppressed
+	assert.Nil(t, initRes.Capabilities.Logging)
+	assert.Nil(t, initRes.Capabilities.Prompts)
+	assert.NotNil(t, initRes.Capabilities.Tools)
+	assert.NotNil(t, initRes.Capabilities.Resources)
+
+	// 2. Verify tools/list
+	toolsRes, err := session.ListTools(ctx, &mcp.ListToolsParams{})
+	require.NoError(t, err)
+	toolNames := make([]string, 0, len(toolsRes.Tools))
+	for _, tl := range toolsRes.Tools {
+		toolNames = append(toolNames, tl.Name)
+	}
+	assert.Contains(t, toolNames, "minder_list_projects")
+	assert.Contains(t, toolNames, "minder_show_dashboard")
+
+	// 3. Verify authenticated tools/call via MINDER_AUTH_TOKEN against local gRPC server
+	callRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "minder_list_projects",
+		Arguments: map[string]any{},
+	})
+	require.NoError(t, err)
+	assert.False(t, callRes.IsError, "unexpected tool error: %+v", callRes.Content)
+	require.Len(t, callRes.Content, 1)
+	textContent, ok := callRes.Content[0].(*mcp.TextContent)
+	require.True(t, ok)
+	assert.Contains(t, textContent.Text, "proj-stdio-123")
+	assert.Contains(t, textContent.Text, "stdio-verified-project")
+
+	// 4. Verify resources/read for compliance dashboard
+	readRes, err := session.ReadResource(ctx, &mcp.ReadResourceParams{
+		URI: resources.DashboardURI,
+	})
+	require.NoError(t, err)
+	require.Len(t, readRes.Contents, 1)
+	assert.Equal(t, resources.DashboardMIMEType, readRes.Contents[0].MIMEType)
+	assert.NotEmpty(t, readRes.Contents[0].Text)
+
+	// 5. Close session (closes stdin -> clean EOF exit) and inspect stderr logs
+	require.NoError(t, session.Close())
+
+	stderrOutput := stderrBuf.String()
+	assert.Contains(t, stderrOutput, "WARNING: Running in insecure mode - TLS is disabled")
+
+	var sawStartupLog bool
+	for _, line := range strings.Split(strings.TrimSpace(stderrOutput), "\n") {
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err == nil &&
+			entry["msg"] == "Starting Minder MCP server" &&
+			entry["transport"] == "stdio" {
+			sawStartupLog = true
+		}
+	}
+	assert.True(t, sawStartupLog, "expected JSON startup log on stderr, got:\n%s", stderrOutput)
+}
+
+func TestStdioSubprocessSignalCancelsBlockedRPC(t *testing.T) {
+	t.Parallel()
+
+	binPath := sharedTestBinary(t)
+
+	tokenObj := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub": "stdio-signal-user",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	validJWT, err := tokenObj.SignedString([]byte("test-signing-secret"))
+	require.NoError(t, err)
+
+	signals := []struct {
+		name string
+		sig  os.Signal
+	}{
+		{name: "SIGTERM", sig: syscall.SIGTERM},
+		{name: "SIGINT", sig: os.Interrupt},
+	}
+
+	for _, tc := range signals {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer func() { _ = lis.Close() }()
+
+			healthSrv := &blockingHealthServer{
+				entered:   make(chan struct{}, 1),
+				release:   make(chan struct{}),
+				cancelled: make(chan struct{}, 1),
+			}
+			defer close(healthSrv.release)
+
+			grpcSrv := grpc.NewServer()
+			minderv1.RegisterHealthServiceServer(grpcSrv, healthSrv)
+			go func() { _ = grpcSrv.Serve(lis) }()
+			defer grpcSrv.Stop()
+
+			grpcPort := lis.Addr().(*net.TCPAddr).Port
+
+			var stderrBuf syncBuffer
+			cmd := exec.Command(binPath, "--stdio")
+			cmd.Stderr = &stderrBuf
+			cmd.Env = []string{
+				"PATH=" + os.Getenv("PATH"),
+				"MINDER_SERVER_HOST=127.0.0.1",
+				fmt.Sprintf("MINDER_SERVER_PORT=%d", grpcPort),
+				"MINDER_INSECURE=true",
+				"MINDER_AUTH_TOKEN=" + validJWT,
+				"LOG_LEVEL=info",
+			}
+
+			// Keep stdinPipe open throughout the signal test so shutdown cannot rely on stdin EOF
+			stdinPipe, err := cmd.StdinPipe()
+			require.NoError(t, err)
+			defer func() { _ = stdinPipe.Close() }()
+
+			stdoutPipe, err := cmd.StdoutPipe()
+			require.NoError(t, err)
+
+			require.NoError(t, cmd.Start())
+
+			waitCh := make(chan error, 1)
+			go func() {
+				waitCh <- cmd.Wait()
+			}()
+
+			// Complete MCP handshake over raw stdio pipes
+			initLine := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"sig-client","version":"1.0"}}}` + "\n"
+			_, err = io.WriteString(stdinPipe, initLine)
+			require.NoError(t, err)
+
+			stdoutReader := bufio.NewReader(stdoutPipe)
+			initRespLine, err := stdoutReader.ReadString('\n')
+			require.NoError(t, err, "failed reading initialize response; stderr: %s", stderrBuf.String())
+			assert.Contains(t, initRespLine, `"minder-mcp"`)
+
+			// Drain any further stdout frames asynchronously so stdout never blocks
+			go func() {
+				_, _ = io.Copy(io.Discard, stdoutReader)
+			}()
+
+			// Trigger tools/call while keeping stdinPipe open
+			callLines := `{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}` + "\n" +
+				`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"minder_list_projects","arguments":{}}}` + "\n"
+			_, err = io.WriteString(stdinPipe, callLines)
+			require.NoError(t, err)
+
+			select {
+			case <-healthSrv.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for CheckHealth to be entered; stderr: %s", stderrBuf.String())
+			}
+
+			sigStart := time.Now()
+			require.NoError(t, cmd.Process.Signal(tc.sig))
+
+			select {
+			case <-healthSrv.cancelled:
+				assert.Less(t, time.Since(sigStart), 500*time.Millisecond,
+					"gRPC CheckHealth context should cancel promptly on %s", tc.name)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("Minder gRPC context was not cancelled on %s while stdin remained open", tc.name)
+			}
+
+			select {
+			case waitErr := <-waitCh:
+				require.NoError(t, waitErr, "expected clean exit code 0 on %s; stderr: %s", tc.name, stderrBuf.String())
+				assert.Less(t, time.Since(sigStart), 500*time.Millisecond,
+					"subprocess should exit promptly on %s even with open stdin", tc.name)
+			case <-time.After(2 * time.Second):
+				_ = cmd.Process.Kill()
+				t.Fatalf("minder-mcp --stdio hung after %s with stdin open; stderr: %s", tc.name, stderrBuf.String())
+			}
+		})
+	}
+}
+
+func reserveFreeTCPPort(t *testing.T) int {
+	t.Helper()
+	lis, err := net.Listen("tcp", ":0")
+	require.NoError(t, err)
+	port := lis.Addr().(*net.TCPAddr).Port
+	require.NoError(t, lis.Close())
+	return port
+}
+
+func TestHTTPSubprocessSignalShutdown(t *testing.T) {
+	t.Parallel()
+
+	binPath := sharedTestBinary(t)
+
+	tokenObj := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub": "http-signal-user",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	validJWT, err := tokenObj.SignedString([]byte("test-signing-secret"))
+	require.NoError(t, err)
+
+	signals := []struct {
+		name string
+		sig  os.Signal
+	}{
+		{name: "SIGTERM", sig: syscall.SIGTERM},
+		{name: "SIGINT", sig: os.Interrupt},
+	}
+
+	for _, tc := range signals {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			subCtx, subCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer subCancel()
+
+			grpcLis, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer func() { _ = grpcLis.Close() }()
+
+			healthSrv := &blockingHealthServer{
+				entered:   make(chan struct{}, 1),
+				release:   make(chan struct{}),
+				cancelled: make(chan struct{}, 1),
+			}
+			defer close(healthSrv.release)
+
+			grpcSrv := grpc.NewServer()
+			minderv1.RegisterHealthServiceServer(grpcSrv, healthSrv)
+			go func() { _ = grpcSrv.Serve(grpcLis) }()
+			defer grpcSrv.Stop()
+
+			grpcPort := grpcLis.Addr().(*net.TCPAddr).Port
+			httpPort := reserveFreeTCPPort(t)
+			mcpURL := fmt.Sprintf("http://127.0.0.1:%d/mcp", httpPort)
+
+			var stderrBuf syncBuffer
+			// Launch default HTTP mode (WITHOUT --stdio)
+			cmd := exec.Command(binPath)
+			cmd.Stderr = &stderrBuf
+			cmd.Env = []string{
+				"PATH=" + os.Getenv("PATH"),
+				"MINDER_SERVER_HOST=127.0.0.1",
+				fmt.Sprintf("MINDER_SERVER_PORT=%d", grpcPort),
+				"MINDER_INSECURE=true",
+				"MINDER_AUTH_TOKEN=" + validJWT,
+				fmt.Sprintf("MCP_PORT=%d", httpPort),
+				"LOG_LEVEL=info",
+			}
+			require.NoError(t, cmd.Start())
+
+			waitCh := make(chan error, 1)
+			go func() {
+				waitCh <- cmd.Wait()
+			}()
+			t.Cleanup(func() {
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+			})
+
+			httpClient := &http.Client{Timeout: 5 * time.Second}
+
+			// Wait for the HTTP listener to accept MCP initialize and return a session ID
+			initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"http-sig-client","version":"1.0"}}}`
+			var (
+				sessionID  string
+				lastStatus int
+				lastBody   string
+				lastErr    error
+			)
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				req, reqErr := http.NewRequestWithContext(subCtx, http.MethodPost, mcpURL, bytes.NewBufferString(initBody))
+				require.NoError(t, reqErr)
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Accept", "application/json, text/event-stream")
+
+				resp, doErr := httpClient.Do(req)
+				if doErr != nil {
+					lastErr = doErr
+				} else {
+					raw, _ := io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+					lastStatus = resp.StatusCode
+					lastBody = string(raw)
+					if resp.StatusCode == http.StatusOK {
+						sessionID = resp.Header.Get("Mcp-Session-Id")
+						break
+					}
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			require.NotEmpty(t, sessionID,
+				"HTTP server did not become ready (status=%d, err=%v, body=%q); stderr: %s",
+				lastStatus, lastErr, lastBody, stderrBuf.String())
+
+			// Also open a long-lived standalone GET SSE stream to verify Shutdown doesn't hang on SSE
+			sseReq, err := http.NewRequestWithContext(subCtx, http.MethodGet, mcpURL, nil)
+			require.NoError(t, err)
+			sseReq.Header.Set("Accept", "text/event-stream")
+			sseReq.Header.Set("Mcp-Session-Id", sessionID)
+			sseResp, err := (&http.Client{}).Do(sseReq)
+			require.NoError(t, err)
+			defer func() { _ = sseResp.Body.Close() }()
+			require.Equal(t, http.StatusOK, sseResp.StatusCode)
+
+			// Start an in-flight POST tools/call that blocks in Minder CheckHealth
+			go func() {
+				callBody := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"minder_list_projects","arguments":{}}}`
+				callReq, reqErr := http.NewRequestWithContext(subCtx, http.MethodPost, mcpURL, bytes.NewBufferString(callBody))
+				if reqErr != nil {
+					return
+				}
+				callReq.Header.Set("Content-Type", "application/json")
+				callReq.Header.Set("Accept", "application/json, text/event-stream")
+				callReq.Header.Set("Mcp-Session-Id", sessionID)
+				resp, doErr := (&http.Client{}).Do(callReq)
+				if doErr == nil && resp != nil {
+					_ = resp.Body.Close()
+				}
+			}()
+
+			select {
+			case <-healthSrv.entered:
+			case <-time.After(5 * time.Second):
+				_ = cmd.Process.Kill()
+				t.Fatalf("timed out waiting for HTTP tools/call to enter CheckHealth; stderr: %s", stderrBuf.String())
+			}
+
+			// Also open an unread TCP preconnection (http.StateNew, zero HTTP bytes sent) alongside active work
+			preConn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", httpPort), 2*time.Second)
+			require.NoError(t, err)
+			defer func() { _ = preConn.Close() }()
+			time.Sleep(25 * time.Millisecond)
+
+			sigStart := time.Now()
+			require.NoError(t, cmd.Process.Signal(tc.sig))
+
+			// 1. Active Minder gRPC CheckHealth must cancel promptly
+			select {
+			case <-healthSrv.cancelled:
+				assert.Less(t, time.Since(sigStart), 500*time.Millisecond,
+					"gRPC CheckHealth context should cancel promptly on %s in HTTP mode", tc.name)
+			case <-time.After(2 * time.Second):
+				_ = cmd.Process.Kill()
+				t.Fatalf("Minder gRPC context was not cancelled on %s in HTTP mode", tc.name)
+			}
+
+			// 2. HTTP server subprocess must exit cleanly with code 0 promptly
+			select {
+			case waitErr := <-waitCh:
+				require.NoError(t, waitErr, "expected clean exit code 0 on %s in HTTP mode; stderr: %s", tc.name, stderrBuf.String())
+				assert.Less(t, time.Since(sigStart), 500*time.Millisecond,
+					"HTTP subprocess should exit promptly on %s", tc.name)
+			case <-time.After(2 * time.Second):
+				_ = cmd.Process.Kill()
+				t.Fatalf("minder-mcp HTTP server stayed alive after %s; stderr: %s", tc.name, stderrBuf.String())
+			}
+			assert.NotContains(t, stderrBuf.String(), "Failed to start server")
+			assert.NotContains(t, stderrBuf.String(), "context deadline exceeded")
+
+			// 3. Subsequent TCP connections to MCP_PORT must be refused
+			conn, dialErr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", httpPort), 200*time.Millisecond)
+			if conn != nil {
+				_ = conn.Close()
+			}
+			require.Error(t, dialErr, "expected TCP listener on port %d to be closed after %s", httpPort, tc.name)
+		})
+	}
+}
+
+func TestHTTPSubprocessPreconnectIdleShutdown(t *testing.T) {
+	t.Parallel()
+
+	binPath := sharedTestBinary(t)
+
+	signals := []struct {
+		name string
+		sig  os.Signal
+	}{
+		{name: "SIGTERM", sig: syscall.SIGTERM},
+		{name: "SIGINT", sig: os.Interrupt},
+	}
+
+	for _, tc := range signals {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			subCtx, subCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer subCancel()
+
+			httpPort := reserveFreeTCPPort(t)
+			addr := fmt.Sprintf("127.0.0.1:%d", httpPort)
+			mcpURL := fmt.Sprintf("http://%s/mcp", addr)
+
+			var stderrBuf syncBuffer
+			cmd := exec.Command(binPath)
+			cmd.Stderr = &stderrBuf
+			cmd.Env = []string{
+				"PATH=" + os.Getenv("PATH"),
+				"MINDER_SERVER_HOST=127.0.0.1",
+				"MINDER_SERVER_PORT=443",
+				"MINDER_INSECURE=true",
+				fmt.Sprintf("MCP_PORT=%d", httpPort),
+				"LOG_LEVEL=info",
+			}
+			require.NoError(t, cmd.Start())
+
+			waitCh := make(chan error, 1)
+			go func() {
+				waitCh <- cmd.Wait()
+			}()
+			t.Cleanup(func() {
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+			})
+
+			httpClient := &http.Client{Timeout: 2 * time.Second}
+			initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"preconnect-probe","version":"1.0"}}}`
+			var ready bool
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				req, reqErr := http.NewRequestWithContext(subCtx, http.MethodPost, mcpURL, bytes.NewBufferString(initBody))
+				require.NoError(t, reqErr)
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Accept", "application/json, text/event-stream")
+
+				resp, doErr := httpClient.Do(req)
+				if doErr == nil {
+					_ = resp.Body.Close()
+					if resp.StatusCode == http.StatusOK {
+						ready = true
+						break
+					}
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			require.True(t, ready, "HTTP server did not become ready; stderr: %s", stderrBuf.String())
+			httpClient.CloseIdleConnections()
+
+			// Open a raw TCP preconnection that sends zero HTTP bytes (http.StateNew) with no active work
+			preConn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+			require.NoError(t, err)
+			defer func() { _ = preConn.Close() }()
+			time.Sleep(25 * time.Millisecond)
+
+			sigStart := time.Now()
+			require.NoError(t, cmd.Process.Signal(tc.sig))
+
+			select {
+			case waitErr := <-waitCh:
+				require.NoError(t, waitErr,
+					"expected exit code 0 on %s with unread TCP preconnection; stderr: %s",
+					tc.name, stderrBuf.String())
+				assert.Less(t, time.Since(sigStart), 500*time.Millisecond,
+					"unread TCP preconnection must not delay %s shutdown by 5s", tc.name)
+			case <-time.After(2 * time.Second):
+				_ = cmd.Process.Kill()
+				t.Fatalf("HTTP shutdown stalled on unread TCP preconnection after %s; stderr: %s",
+					tc.name, stderrBuf.String())
+			}
+
+			stderrOut := stderrBuf.String()
+			assert.NotContains(t, stderrOut, "Failed to start server")
+			assert.NotContains(t, stderrOut, "context deadline exceeded")
+		})
+	}
+}
+
+func TestHTTPSubprocessPartialRequestShutdown(t *testing.T) {
+	t.Parallel()
+
+	binPath := sharedTestBinary(t)
+
+	cases := []struct {
+		name    string
+		payload string
+	}{
+		{
+			name:    "partial_headers_StateActive",
+			payload: "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n",
+		},
+		{
+			name: "partial_body_inside_ServeHTTP",
+			payload: "POST /mcp HTTP/1.1\r\n" +
+				"Host: 127.0.0.1\r\n" +
+				"Content-Type: application/json\r\n" +
+				"Accept: application/json, text/event-stream\r\n" +
+				"Content-Length: 4096\r\n\r\n{",
+		},
+	}
+
+	signals := []struct {
+		name string
+		sig  os.Signal
+	}{
+		{name: "SIGTERM", sig: syscall.SIGTERM},
+		{name: "SIGINT", sig: os.Interrupt},
+	}
+
+	for _, sc := range cases {
+		for _, tc := range signals {
+			t.Run(sc.name+"_"+tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				subCtx, subCancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer subCancel()
+
+				httpPort := reserveFreeTCPPort(t)
+				addr := fmt.Sprintf("127.0.0.1:%d", httpPort)
+				mcpURL := fmt.Sprintf("http://%s/mcp", addr)
+
+				var stderrBuf syncBuffer
+				cmd := exec.Command(binPath)
+				cmd.Stderr = &stderrBuf
+				cmd.Env = []string{
+					"PATH=" + os.Getenv("PATH"),
+					"MINDER_SERVER_HOST=127.0.0.1",
+					"MINDER_SERVER_PORT=443",
+					"MINDER_INSECURE=true",
+					fmt.Sprintf("MCP_PORT=%d", httpPort),
+					"LOG_LEVEL=info",
+				}
+				require.NoError(t, cmd.Start())
+
+				waitCh := make(chan error, 1)
+				go func() {
+					waitCh <- cmd.Wait()
+				}()
+				t.Cleanup(func() {
+					if cmd.Process != nil {
+						_ = cmd.Process.Kill()
+					}
+				})
+
+				httpClient := &http.Client{Timeout: 2 * time.Second}
+				initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"partial-probe","version":"1.0"}}}`
+				var ready bool
+				deadline := time.Now().Add(5 * time.Second)
+				for time.Now().Before(deadline) {
+					req, reqErr := http.NewRequestWithContext(subCtx, http.MethodPost, mcpURL, bytes.NewBufferString(initBody))
+					require.NoError(t, reqErr)
+					req.Header.Set("Content-Type", "application/json")
+					req.Header.Set("Accept", "application/json, text/event-stream")
+
+					resp, doErr := httpClient.Do(req)
+					if doErr == nil {
+						_ = resp.Body.Close()
+						if resp.StatusCode == http.StatusOK {
+							ready = true
+							break
+						}
+					}
+					time.Sleep(15 * time.Millisecond)
+				}
+				require.True(t, ready, "HTTP server did not become ready; stderr: %s", stderrBuf.String())
+				httpClient.CloseIdleConnections()
+
+				// Open TCP connection and send partial headers or partial POST body
+				partialConn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+				require.NoError(t, err)
+				defer func() { _ = partialConn.Close() }()
+				_, err = io.WriteString(partialConn, sc.payload)
+				require.NoError(t, err)
+				time.Sleep(25 * time.Millisecond)
+
+				sigStart := time.Now()
+				require.NoError(t, cmd.Process.Signal(tc.sig))
+
+				select {
+				case waitErr := <-waitCh:
+					require.NoError(t, waitErr,
+						"expected exit code 0 on %s (%s); stderr: %s",
+						tc.name, sc.name, stderrBuf.String())
+					assert.Less(t, time.Since(sigStart), 1500*time.Millisecond,
+						"%s must not delay %s shutdown", sc.name, tc.name)
+				case <-time.After(3 * time.Second):
+					_ = cmd.Process.Kill()
+					t.Fatalf("HTTP shutdown stalled on %s after %s; stderr: %s",
+						sc.name, tc.name, stderrBuf.String())
+				}
+
+				stderrOut := stderrBuf.String()
+				assert.NotContains(t, stderrOut, "Failed to start server")
+				assert.NotContains(t, stderrOut, "context deadline exceeded")
+			})
+		}
+	}
+}
+
+func TestHTTPShutdownPreservesCompletedInitializeResponse(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name              string
+		body              string
+		headers           map[string]string
+		expectSessionHdr  bool
+		expectFieldInBody string
+	}{
+		{
+			name: "initialize_2025-11-25",
+			body: `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"shutdown-race-client","version":"1.0"}}}`,
+			headers: map[string]string{
+				"Content-Type": "application/json",
+				"Accept":       "application/json, text/event-stream",
+			},
+			expectSessionHdr:  true,
+			expectFieldInBody: `"minder-mcp"`,
+		},
+		{
+			name: "server_discover_2026-07-28",
+			body: `{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`,
+			headers: map[string]string{
+				"Content-Type":         "application/json",
+				"Accept":               "application/json, text/event-stream",
+				"MCP-Protocol-Version": "2026-07-28",
+				"Mcp-Method":           "server/discover",
+			},
+			expectSessionHdr:  false,
+			expectFieldInBody: `"2026-07-28"`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			serverCtx, triggerShutdown := context.WithCancel(context.Background())
+			defer triggerShutdown()
+
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			cfg := &config.Config{
+				Minder: config.MinderConfig{
+					AuthToken: "test-token",
+					Host:      "localhost",
+					Port:      443,
+				},
+				MCP: config.MCPConfig{
+					EndpointPath: "/mcp",
+				},
+			}
+
+			mcpServer := newMCPServerWithShutdown(serverCtx, cfg, logger, nil)
+			tl := tools.New(cfg, logger)
+			defer tl.Close()
+			tl.Register(mcpServer)
+			resources.New(logger).Register(mcpServer)
+
+			innerHandler := newHTTPHandler(cfg, logger, mcpServer)
+			connTracker := newHTTPConnTracker()
+
+			// Deterministically trigger shutdown AFTER innerHandler wrote the HTTP 200
+			// JSON result to w, BEFORE connTracker.WrapHandler returns to net/http.
+			hookedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				innerHandler.ServeHTTP(w, r)
+				triggerShutdown()
+				deadline := time.Now().Add(time.Second)
+				for !connTracker.isClosing() && time.Now().Before(deadline) {
+					time.Sleep(time.Millisecond)
+				}
+			})
+
+			httpPort := reserveFreeTCPPort(t)
+			srv := &http.Server{
+				Addr:              fmt.Sprintf("127.0.0.1:%d", httpPort),
+				Handler:           connTracker.WrapHandler(hookedHandler),
+				ReadHeaderTimeout: 10 * time.Second,
+				ConnState:         connTracker.OnConnState,
+				ConnContext:       connTracker.ConnContext,
+				BaseContext: func(_ net.Listener) context.Context {
+					return serverCtx
+				},
+			}
+
+			listening := make(chan struct{})
+			runErrCh := make(chan error, 1)
+			go func() {
+				runErrCh <- runHTTP(serverCtx, srv, connTracker, func() {
+					close(listening)
+				})
+			}()
+
+			select {
+			case <-listening:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for runHTTP listener")
+			}
+
+			reqCtx, cancelReq := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancelReq()
+
+			req, err := http.NewRequestWithContext(
+				reqCtx,
+				http.MethodPost,
+				fmt.Sprintf("http://127.0.0.1:%d/mcp", httpPort),
+				bytes.NewBufferString(tc.body),
+			)
+			require.NoError(t, err)
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+
+			resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+			require.NoError(t, err)
+			rawBody, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+
+			require.NoError(t, readErr, "completed response must not return unexpected EOF during shutdown")
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			require.NotEmpty(t, rawBody, "completed response body must not be truncated during shutdown")
+
+			var rpcResp map[string]any
+			require.NoError(t, json.Unmarshal(rawBody, &rpcResp), "invalid JSON body: %q", string(rawBody))
+			assert.Equal(t, "2.0", rpcResp["jsonrpc"])
+			assert.NotNil(t, rpcResp["result"])
+			assert.Contains(t, string(rawBody), tc.expectFieldInBody)
+			if tc.expectSessionHdr {
+				assert.NotEmpty(t, resp.Header.Get("Mcp-Session-Id"))
+			}
+
+			select {
+			case runErr := <-runErrCh:
+				require.NoError(t, runErr)
+			case <-time.After(2 * time.Second):
+				t.Fatal("runHTTP did not exit cleanly after shutdown")
+			}
+		})
+	}
 }
