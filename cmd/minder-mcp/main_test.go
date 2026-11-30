@@ -1969,3 +1969,276 @@ func TestHTTPHandlerDuplicateInFlightRequestIDRejected(t *testing.T) {
 	_ = reuseResp.Body.Close()
 	assert.Equal(t, http.StatusOK, reuseResp.StatusCode)
 }
+
+func TestHTTPHandlerNumericRequestIDNormalization(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = lis.Close() }()
+
+	projSrv := newPerProjectBlockingServer("proj-int", "proj-float")
+	grpcSrv := grpc.NewServer()
+	minderv1.RegisterHealthServiceServer(grpcSrv, projSrv)
+	minderv1.RegisterProjectsServiceServer(grpcSrv, projSrv)
+	go func() { _ = grpcSrv.Serve(lis) }()
+	defer grpcSrv.Stop()
+
+	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub": "num-norm-test",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	signedTok, err := tok.SignedString([]byte("secret"))
+	require.NoError(t, err)
+
+	cfg := &config.Config{
+		Minder: config.MinderConfig{
+			AuthToken: signedTok,
+			Host:      "127.0.0.1",
+			Port:      lis.Addr().(*net.TCPAddr).Port,
+			Insecure:  true,
+		},
+		MCP: config.MCPConfig{
+			Port:         8080,
+			EndpointPath: "/mcp",
+		},
+	}
+
+	mcpServer := newMCPServer(cfg, logger)
+	tl := tools.New(cfg, logger)
+	defer tl.Close()
+	tl.Register(mcpServer)
+	resources.New(logger).Register(mcpServer)
+
+	transportHandler := newMCPTransportHandler(cfg, logger, mcpServer, defaultHeartbeatInterval)
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", transportHandler)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"num-norm","version":"1.0"}}}`
+	initReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(initBody))
+	require.NoError(t, err)
+	initReq.Header.Set("Content-Type", "application/json")
+	initReq.Header.Set("Accept", "application/json, text/event-stream")
+	initResp, err := srv.Client().Do(initReq)
+	require.NoError(t, err)
+	_ = initResp.Body.Close()
+	sessionID := initResp.Header.Get("Mcp-Session-Id")
+	require.NotEmpty(t, sessionID)
+
+	doPOST := func(payload string) (int, []byte) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(payload))
+		require.NoError(t, reqErr)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("MCP-Protocol-Version", "2025-03-26")
+		req.Header.Set("Mcp-Session-Id", sessionID)
+		resp, doErr := srv.Client().Do(req)
+		require.NoError(t, doErr)
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	// Start blocked call with integer id=1
+	call1Done := make(chan struct{})
+	go func() {
+		defer close(call1Done)
+		doPOST(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"minder_list_projects","arguments":{"project_id":"proj-int"}}}`)
+	}()
+
+	select {
+	case <-projSrv.entered["proj-int"]:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for id=1 to enter Minder")
+	}
+
+	// 1. Equivalent numeric encodings (1.0, 1.00, 1e0) must be rejected as duplicates of id=1
+	for _, eqID := range []string{"1.0", "1.00", "1e0"} {
+		statusCode, raw := doPOST(`{"jsonrpc":"2.0","id":` + eqID + `,"method":"tools/list","params":{}}`)
+		assert.Equal(t, http.StatusBadRequest, statusCode, "id=%s should collide with id=1: %s", eqID, string(raw))
+		assert.Contains(t, string(raw), "duplicate in-flight request ID")
+	}
+
+	// String id="1" is distinct from numeric id=1 and must succeed
+	strStatus, _ := doPOST(`{"jsonrpc":"2.0","id":"1","method":"tools/list","params":{}}`)
+	assert.Equal(t, http.StatusOK, strStatus)
+
+	// Intra-batch equivalent numeric encodings (10 vs 10.0, 0 vs -0.0) must be rejected with 400
+	for _, batch := range []string{
+		`[{"jsonrpc":"2.0","id":10,"method":"tools/list"},{"jsonrpc":"2.0","id":10.0,"method":"tools/list"}]`,
+		`[{"jsonrpc":"2.0","id":0,"method":"tools/list"},{"jsonrpc":"2.0","id":-0.0,"method":"tools/list"}]`,
+	} {
+		bStatus, bRaw := doPOST(batch)
+		assert.Equal(t, http.StatusBadRequest, bStatus, "batch should fail duplicate check: %s", string(bRaw))
+	}
+
+	// 2. Cancelling with requestId=1.0 must cancel in-flight id=1
+	cStatus, _ := doPOST(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1.0}}`)
+	assert.Equal(t, http.StatusAccepted, cStatus)
+	select {
+	case <-projSrv.cancelled["proj-int"]:
+	case <-time.After(2 * time.Second):
+		t.Fatal("requestId=1.0 did not cancel in-flight id=1")
+	}
+	<-call1Done
+
+	// 3. Reverse direction: in-flight id=2.0 must be cancelled by integer requestId=2
+	call2Done := make(chan struct{})
+	go func() {
+		defer close(call2Done)
+		doPOST(`{"jsonrpc":"2.0","id":2.0,"method":"tools/call","params":{"name":"minder_list_projects","arguments":{"project_id":"proj-float"}}}`)
+	}()
+
+	select {
+	case <-projSrv.entered["proj-float"]:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for id=2.0 to enter Minder")
+	}
+
+	c2Status, _ := doPOST(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}`)
+	assert.Equal(t, http.StatusAccepted, c2Status)
+	select {
+	case <-projSrv.cancelled["proj-float"]:
+	case <-time.After(2 * time.Second):
+		t.Fatal("requestId=2 did not cancel in-flight id=2.0")
+	}
+	<-call2Done
+	assert.Equal(t, 0, transportHandler.activeCallCount())
+}
+
+func TestHTTPHandlerInvalidCancelNotificationsIgnored(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = lis.Close() }()
+
+	healthSrv := &blockingHealthServer{
+		entered:   make(chan struct{}, 1),
+		release:   make(chan struct{}),
+		cancelled: make(chan struct{}, 1),
+	}
+	grpcSrv := grpc.NewServer()
+	minderv1.RegisterHealthServiceServer(grpcSrv, healthSrv)
+	go func() { _ = grpcSrv.Serve(lis) }()
+	defer grpcSrv.Stop()
+
+	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub": "invalid-cancel-test",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	signedTok, err := tok.SignedString([]byte("secret"))
+	require.NoError(t, err)
+
+	cfg := &config.Config{
+		Minder: config.MinderConfig{
+			AuthToken: signedTok,
+			Host:      "127.0.0.1",
+			Port:      lis.Addr().(*net.TCPAddr).Port,
+			Insecure:  true,
+		},
+		MCP: config.MCPConfig{
+			Port:         8080,
+			EndpointPath: "/mcp",
+		},
+	}
+
+	mcpServer := newMCPServer(cfg, logger)
+	tl := tools.New(cfg, logger)
+	defer tl.Close()
+	tl.Register(mcpServer)
+	resources.New(logger).Register(mcpServer)
+
+	transportHandler := newMCPTransportHandler(cfg, logger, mcpServer, defaultHeartbeatInterval)
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", transportHandler)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"inv-cancel","version":"1.0"}}}`
+	initReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(initBody))
+	require.NoError(t, err)
+	initReq.Header.Set("Content-Type", "application/json")
+	initReq.Header.Set("Accept", "application/json, text/event-stream")
+	initResp, err := srv.Client().Do(initReq)
+	require.NoError(t, err)
+	_ = initResp.Body.Close()
+	sessionID := initResp.Header.Get("Mcp-Session-Id")
+	require.NotEmpty(t, sessionID)
+
+	doPOST := func(payload string) int {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", bytes.NewBufferString(payload))
+		require.NoError(t, reqErr)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("MCP-Protocol-Version", "2025-03-26")
+		req.Header.Set("Mcp-Session-Id", sessionID)
+		resp, doErr := srv.Client().Do(req)
+		require.NoError(t, doErr)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	callDone := make(chan struct{})
+	go func() {
+		defer close(callDone)
+		doPOST(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"minder_list_projects","arguments":{}}}`)
+	}()
+
+	select {
+	case <-healthSrv.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for id=1 to enter Minder")
+	}
+
+	malformedCancels := []struct {
+		name string
+		raw  string
+	}{
+		{name: "non-string reason", raw: `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":123}}`},
+		{name: "non-object _meta", raw: `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"_meta":"bad"}}`},
+		{name: "null id member on notification", raw: `{"jsonrpc":"2.0","id":null,"method":"notifications/cancelled","params":{"requestId":1}}`},
+		{name: "boolean requestId", raw: `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":true}}`},
+		{name: "null requestId", raw: `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":null}}`},
+		{name: "missing requestId", raw: `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}`},
+		{name: "wrong case RequestId", raw: `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"RequestId":1}}`},
+	}
+
+	for _, mc := range malformedCancels {
+		// Standalone malformed notification
+		doPOST(mc.raw)
+		// Malformed notification bundled inside a valid 2025-03-26 batch alongside a valid call
+		doPOST(`[` + mc.raw + `,{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}]`)
+
+		select {
+		case <-healthSrv.cancelled:
+			t.Fatalf("malformed cancellation (%s) must not cancel in-flight id=1", mc.name)
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+
+	// Valid notifications/cancelled bundled in a valid HTTP batch alongside a call whose
+	// params fail handler unmarshaling (-32602) must still cancel id=1 cleanly
+	mixedWithInvalidCallParams := `[` +
+		`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":"valid cancel"}},` +
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":"not-an-object"}` +
+		`]`
+	assert.Equal(t, http.StatusOK, doPOST(mixedWithInvalidCallParams))
+
+	select {
+	case <-healthSrv.cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("valid cancellation in accepted batch did not cancel id=1")
+	}
+
+	<-callDone
+	assert.Equal(t, 0, transportHandler.activeCallCount())
+}

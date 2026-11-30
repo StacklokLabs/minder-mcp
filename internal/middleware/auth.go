@@ -24,34 +24,15 @@ const InternalRequestIDHeader = "X-Minder-Internal-Request-Id"
 // call in a batch has an isolated cancellation context.
 const InternalCallMetaKey = "io.stacklok.minder.internal/call-id"
 
-type registeredRequestEntry struct {
-	ctx         context.Context
-	onValidated func()
-}
-
-var inflightRequestContexts sync.Map // string -> *registeredRequestEntry
+var inflightRequestContexts sync.Map // string -> context.Context
 
 // RegisterRequestContext registers an in-flight HTTP request context and returns
 // a random correlation token. Call UnregisterRequestContext when the HTTP request finishes.
 func RegisterRequestContext(ctx context.Context) string {
-	return RegisterRequestContextWithHook(ctx, nil)
-}
-
-// RegisterRequestContextWithHook registers an in-flight HTTP request context along with
-// an optional callback invoked once when the SDK validates and dispatches the request
-// into MCPAuthMiddleware.
-func RegisterRequestContextWithHook(ctx context.Context, onValidated func()) string {
 	var buf [16]byte
 	_, _ = rand.Read(buf[:])
 	id := hex.EncodeToString(buf[:])
-	var onceHook func()
-	if onValidated != nil {
-		onceHook = sync.OnceFunc(onValidated)
-	}
-	inflightRequestContexts.Store(id, &registeredRequestEntry{
-		ctx:         ctx,
-		onValidated: onceHook,
-	})
+	inflightRequestContexts.Store(id, ctx)
 	return id
 }
 
@@ -62,13 +43,13 @@ func UnregisterRequestContext(id string) {
 	}
 }
 
-func lookupRequestEntry(id string) (*registeredRequestEntry, bool) {
+func lookupRequestContext(id string) (context.Context, bool) {
 	v, ok := inflightRequestContexts.Load(id)
 	if !ok {
 		return nil, false
 	}
-	entry, ok := v.(*registeredRequestEntry)
-	return entry, ok
+	ctx, ok := v.(context.Context)
+	return ctx, ok
 }
 
 func mergeCancelContext(parent, httpCtx context.Context) (context.Context, context.CancelFunc) {
@@ -136,8 +117,8 @@ func extractPerCallContext(req mcp.Request) context.Context {
 	if len(meta) == 0 {
 		params.SetMeta(nil)
 	}
-	if entry, found := lookupRequestEntry(callToken); found {
-		return entry.ctx
+	if itemCtx, found := lookupRequestContext(callToken); found {
+		return itemCtx
 	}
 	return nil
 }
@@ -152,13 +133,10 @@ func MCPAuthMiddleware(fallbackToken string) mcp.Middleware {
 			targetCtx := extractPerCallContext(req)
 			if req != nil {
 				if extra := req.GetExtra(); extra != nil {
-					if reqID := extra.Header.Get(InternalRequestIDHeader); reqID != "" {
-						if entry, ok := lookupRequestEntry(reqID); ok {
-							if entry.onValidated != nil {
-								entry.onValidated()
-							}
-							if targetCtx == nil {
-								targetCtx = entry.ctx
+					if targetCtx == nil {
+						if reqID := extra.Header.Get(InternalRequestIDHeader); reqID != "" {
+							if httpCtx, ok := lookupRequestContext(reqID); ok {
+								targetCtx = httpCtx
 							}
 						}
 					}

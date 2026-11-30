@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/stacklok/minder-mcp/internal/config"
@@ -168,32 +169,23 @@ func isJSONRPCResponseOnly(body []byte) bool {
 	return true
 }
 
-func canonicalizeRequestID(raw json.RawMessage) (string, bool) {
+// parseCanonicalRequestID decodes a raw JSON-RPC request ID using the same
+// rules as go-sdk's jsonrpc.DecodeMessage + jsonrpc.MakeID so equivalent numeric
+// encodings (e.g. 1, 1.0, 1e0, or -0, 0, 0.0) normalize to identical jsonrpc.ID values.
+func parseCanonicalRequestID(raw json.RawMessage) (jsonrpc.ID, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return "", false
+		return jsonrpc.ID{}, false
 	}
-	if trimmed[0] == '"' {
-		var s string
-		if json.Unmarshal(trimmed, &s) != nil {
-			return "", false
-		}
-		return "s:" + s, true
+	var v any
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		return jsonrpc.ID{}, false
 	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	var tok any
-	if err := dec.Decode(&tok); err != nil {
-		return "", false
+	id, err := jsonrpc.MakeID(v)
+	if err != nil || !id.IsValid() {
+		return jsonrpc.ID{}, false
 	}
-	num, ok := tok.(json.Number)
-	if !ok {
-		return "", false
-	}
-	if i, err := num.Int64(); err == nil {
-		return fmt.Sprintf("n:%d", i), true
-	}
-	return "n:" + num.String(), true
+	return id, true
 }
 
 func stripInternalMetaFromObj(obj map[string]json.RawMessage) bool {
@@ -264,13 +256,115 @@ func sanitizeClientInternalMeta(body []byte) []byte {
 	return body
 }
 
+type legacyMethodSpec struct {
+	notification    bool
+	missingParamsOK bool
+}
+
+var legacyServerMethods = map[string]legacyMethodSpec{
+	"completion/complete":              {notification: false, missingParamsOK: false},
+	"initialize":                       {notification: false, missingParamsOK: false},
+	"ping":                             {notification: false, missingParamsOK: true},
+	"prompts/list":                     {notification: false, missingParamsOK: true},
+	"prompts/get":                      {notification: false, missingParamsOK: false},
+	"tools/list":                       {notification: false, missingParamsOK: true},
+	"tools/call":                       {notification: false, missingParamsOK: false},
+	"resources/list":                   {notification: false, missingParamsOK: true},
+	"resources/templates/list":         {notification: false, missingParamsOK: true},
+	"resources/read":                   {notification: false, missingParamsOK: false},
+	"logging/setLevel":                 {notification: false, missingParamsOK: false},
+	"resources/subscribe":              {notification: false, missingParamsOK: false},
+	"resources/unsubscribe":            {notification: false, missingParamsOK: false},
+	"notifications/cancelled":          {notification: true, missingParamsOK: true},
+	"notifications/initialized":        {notification: true, missingParamsOK: true},
+	"notifications/roots/list_changed": {notification: true, missingParamsOK: true},
+	"notifications/progress":           {notification: true, missingParamsOK: false},
+}
+
 func methodAllowsMissingParams(method string) bool {
-	switch method {
-	case "ping", "prompts/list", "tools/list", "resources/list", "resources/templates/list":
-		return true
-	default:
+	spec, ok := legacyServerMethods[method]
+	return ok && !spec.notification && spec.missingParamsOK
+}
+
+// isValidLegacyDecodedMessage mirrors go-sdk's checkRequest on decoded legacy
+// JSON-RPC messages so a malformed sibling in a batch prevents any side effects.
+func isValidLegacyDecodedMessage(msg jsonrpc.Message) bool {
+	jreq, ok := msg.(*jsonrpc.Request)
+	if !ok {
+		_, isResp := msg.(*jsonrpc.Response)
+		return isResp
+	}
+	spec, known := legacyServerMethods[jreq.Method]
+	if !known {
 		return false
 	}
+	if spec.notification && jreq.IsCall() {
+		return false
+	}
+	if !spec.notification && !jreq.IsCall() {
+		return false
+	}
+	if !spec.missingParamsOK && len(bytes.TrimSpace(jreq.Params)) == 0 {
+		return false
+	}
+	return true
+}
+
+func validateCancelParamsFields(rawParams map[string]json.RawMessage) (jsonrpc.ID, bool) {
+	rawReqID, ok := rawParams["requestId"]
+	if !ok {
+		return jsonrpc.ID{}, false
+	}
+	targetID, ok := parseCanonicalRequestID(rawReqID)
+	if !ok {
+		return jsonrpc.ID{}, false
+	}
+	if rawReason, hasReason := rawParams["reason"]; hasReason {
+		tr := bytes.TrimSpace(rawReason)
+		if len(tr) > 0 && !bytes.Equal(tr, []byte("null")) {
+			var reason string
+			if json.Unmarshal(tr, &reason) != nil {
+				return jsonrpc.ID{}, false
+			}
+		}
+	}
+	if rawMeta, hasMeta := rawParams["_meta"]; hasMeta {
+		tm := bytes.TrimSpace(rawMeta)
+		if len(tm) > 0 && !bytes.Equal(tm, []byte("null")) {
+			var meta map[string]any
+			if tm[0] != '{' || json.Unmarshal(tm, &meta) != nil {
+				return jsonrpc.ID{}, false
+			}
+		}
+	}
+	return targetID, true
+}
+
+// parseValidCancelNotification strictly validates a notifications/cancelled JSON
+// object against JSON-RPC 2.0 notification rules and go-sdk's mcp.CancelledParams
+// (no "id"/"result"/"error" members, object params with valid string/number
+// requestId, optional string reason, and optional object _meta).
+func parseValidCancelNotification(
+	jreq *jsonrpc.Request,
+	obj map[string]json.RawMessage,
+) (jsonrpc.ID, bool) {
+	if jreq.IsCall() || jreq.Method != "notifications/cancelled" {
+		return jsonrpc.ID{}, false
+	}
+	for _, forbidden := range []string{"id", "result", "error"} {
+		if _, exists := obj[forbidden]; exists {
+			return jsonrpc.ID{}, false
+		}
+	}
+	trimmedParams := bytes.TrimSpace(jreq.Params)
+	if len(trimmedParams) == 0 || trimmedParams[0] != '{' {
+		return jsonrpc.ID{}, false
+	}
+	var rawParams map[string]json.RawMessage
+	if json.Unmarshal(trimmedParams, &rawParams) != nil {
+		return jsonrpc.ID{}, false
+	}
+	return validateCancelParamsFields(rawParams)
 }
 
 func injectInternalCallMeta(method string, obj map[string]json.RawMessage, callToken string) bool {
@@ -291,7 +385,7 @@ func injectInternalCallMeta(method string, obj map[string]json.RawMessage, callT
 			return false
 		}
 	} else {
-		// Leave invalid non-object params untouched so go-sdk rejects them.
+		// Leave non-object params untouched so go-sdk returns -32602 InvalidParams.
 		return false
 	}
 
@@ -319,86 +413,118 @@ func injectInternalCallMeta(method string, obj map[string]json.RawMessage, callT
 }
 
 type preparedLegacyCall struct {
-	canonicalID string
-	rawID       json.RawMessage
-	metaToken   string
-	cancel      context.CancelFunc
+	id        jsonrpc.ID
+	metaToken string
+	cancel    context.CancelFunc
 }
 
-func instrumentCallObject(parentCtx context.Context, obj map[string]json.RawMessage) (preparedLegacyCall, string, bool) {
-	var env rpcEnvelope
-	rawObj, err := json.Marshal(obj)
-	if err != nil || json.Unmarshal(rawObj, &env) != nil || env.JSONRPC != "2.0" {
-		return preparedLegacyCall{}, "", false
+func validateAndInstrumentItem(
+	parentCtx context.Context,
+	rawItem []byte,
+	obj map[string]json.RawMessage,
+) (call preparedLegacyCall, hasCall bool, cancelID jsonrpc.ID, hasCancel bool, valid bool) {
+	msg, err := jsonrpc.DecodeMessage(rawItem)
+	if err != nil || !isValidLegacyDecodedMessage(msg) {
+		return preparedLegacyCall{}, false, jsonrpc.ID{}, false, false
 	}
-	if env.Method == "notifications/cancelled" && len(bytes.TrimSpace(env.ID)) == 0 {
-		if cid, ok := canonicalizeRequestID(env.Params.RequestID); ok {
-			return preparedLegacyCall{}, cid, false
-		}
-		return preparedLegacyCall{}, "", false
-	}
-	if env.Method == "" {
-		return preparedLegacyCall{}, "", false
-	}
-	cid, ok := canonicalizeRequestID(env.ID)
+	jreq, ok := msg.(*jsonrpc.Request)
 	if !ok {
-		return preparedLegacyCall{}, "", false
+		// Valid JSON-RPC response object (e.g. client pong)
+		return preparedLegacyCall{}, false, jsonrpc.ID{}, false, true
 	}
+	if !jreq.IsCall() {
+		if cid, ok := parseValidCancelNotification(jreq, obj); ok {
+			return preparedLegacyCall{}, false, cid, true, true
+		}
+		return preparedLegacyCall{}, false, jsonrpc.ID{}, false, true
+	}
+
 	itemCtx, itemCancel := context.WithCancel(parentCtx)
 	itemToken := middleware.RegisterRequestContext(itemCtx)
-	// Even if params cannot carry _meta (e.g. invalid missing params), still return
-	// canonicalID/rawID so duplicate in-flight ID detection works; go-sdk will validate params.
-	if !injectInternalCallMeta(env.Method, obj, itemToken) {
+	if !injectInternalCallMeta(jreq.Method, obj, itemToken) {
 		middleware.UnregisterRequestContext(itemToken)
 		itemToken = ""
 	}
 	return preparedLegacyCall{
-		canonicalID: cid,
-		rawID:       bytes.TrimSpace(env.ID),
-		metaToken:   itemToken,
-		cancel:      itemCancel,
-	}, "", true
+		id:        jreq.ID,
+		metaToken: itemToken,
+		cancel:    itemCancel,
+	}, true, jsonrpc.ID{}, false, true
+}
+
+func cleanupPreparedCalls(calls []preparedLegacyCall) {
+	for _, c := range calls {
+		if c.metaToken != "" {
+			middleware.UnregisterRequestContext(c.metaToken)
+		}
+		if c.cancel != nil {
+			c.cancel()
+		}
+	}
 }
 
 func prepareSingleLegacyPayload(
 	parentCtx context.Context,
 	body, trimmed []byte,
-) ([]byte, []preparedLegacyCall, []string) {
+) ([]byte, []preparedLegacyCall, []jsonrpc.ID, bool) {
 	var obj map[string]json.RawMessage
 	if json.Unmarshal(trimmed, &obj) != nil {
-		return body, nil, nil
+		return body, nil, nil, false
+	}
+	call, hasCall, cancelID, hasCancel, valid := validateAndInstrumentItem(parentCtx, trimmed, obj)
+	if !valid {
+		return body, nil, nil, false
 	}
 	var calls []preparedLegacyCall
-	var cancelIDs []string
-	call, cancelID, hasCall := instrumentCallObject(parentCtx, obj)
-	if cancelID != "" {
+	var cancelIDs []jsonrpc.ID
+	if hasCancel {
 		cancelIDs = append(cancelIDs, cancelID)
 	}
 	if hasCall {
 		calls = append(calls, call)
 		if call.metaToken != "" {
 			if out, err := json.Marshal(obj); err == nil {
-				return out, calls, cancelIDs
+				return out, calls, cancelIDs, true
 			}
 		}
 	}
-	return body, calls, cancelIDs
+	return body, calls, cancelIDs, true
 }
 
 func prepareBatchLegacyPayload(
 	parentCtx context.Context,
+	protocolVersion string,
 	body, trimmed []byte,
-) ([]byte, []preparedLegacyCall, []string) {
-	var batch []map[string]json.RawMessage
-	if json.Unmarshal(trimmed, &batch) != nil || len(batch) == 0 {
-		return body, nil, nil
+) ([]byte, []preparedLegacyCall, []jsonrpc.ID, bool) {
+	effectiveVersion := protocolVersion
+	if effectiveVersion == "" {
+		effectiveVersion = "2025-03-26"
 	}
+	// JSON-RPC batching was removed in MCP 2025-06-18.
+	if effectiveVersion >= "2025-06-18" {
+		return body, nil, nil, false
+	}
+	var rawItems []json.RawMessage
+	if json.Unmarshal(trimmed, &rawItems) != nil || len(rawItems) == 0 {
+		return body, nil, nil, false
+	}
+	objs := make([]map[string]json.RawMessage, len(rawItems))
 	var calls []preparedLegacyCall
-	var cancelIDs []string
+	var cancelIDs []jsonrpc.ID
 	instrumentedAny := false
-	for _, obj := range batch {
-		call, cancelID, hasCall := instrumentCallObject(parentCtx, obj)
-		if cancelID != "" {
+
+	for i, rawItem := range rawItems {
+		itemTrimmed := bytes.TrimSpace(rawItem)
+		if len(itemTrimmed) == 0 || itemTrimmed[0] != '{' || json.Unmarshal(itemTrimmed, &objs[i]) != nil {
+			cleanupPreparedCalls(calls)
+			return body, nil, nil, false
+		}
+		call, hasCall, cancelID, hasCancel, valid := validateAndInstrumentItem(parentCtx, itemTrimmed, objs[i])
+		if !valid {
+			cleanupPreparedCalls(calls)
+			return body, nil, nil, false
+		}
+		if hasCancel {
 			cancelIDs = append(cancelIDs, cancelID)
 		}
 		if hasCall {
@@ -409,28 +535,29 @@ func prepareBatchLegacyPayload(
 		}
 	}
 	if instrumentedAny {
-		if out, err := json.Marshal(batch); err == nil {
-			return out, calls, cancelIDs
+		if out, err := json.Marshal(objs); err == nil {
+			return out, calls, cancelIDs, true
 		}
 	}
-	return body, calls, cancelIDs
+	return body, calls, cancelIDs, true
 }
 
 func prepareLegacySessionPayload(
 	parentCtx context.Context,
+	protocolVersion string,
 	body []byte,
-) (rewritten []byte, calls []preparedLegacyCall, cancelIDs []string) {
+) (rewritten []byte, calls []preparedLegacyCall, cancelIDs []jsonrpc.ID, valid bool) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
-		return body, nil, nil
+		return body, nil, nil, false
 	}
 	switch trimmed[0] {
 	case '{':
 		return prepareSingleLegacyPayload(parentCtx, body, trimmed)
 	case '[':
-		return prepareBatchLegacyPayload(parentCtx, body, trimmed)
+		return prepareBatchLegacyPayload(parentCtx, protocolVersion, body, trimmed)
 	default:
-		return body, nil, nil
+		return body, nil, nil, false
 	}
 }
 
@@ -547,7 +674,7 @@ func (w *initializeSessionHeaderWriter) Unwrap() http.ResponseWriter {
 
 type activeCallKey struct {
 	sessionKey string
-	requestID  string
+	requestID  jsonrpc.ID
 }
 
 // mcpTransportHandler serves both modern sessionless MCP (2026-07-28+) and legacy
@@ -603,43 +730,43 @@ func newMCPTransportHandler(
 // tryRegisterActiveCalls atomically checks that none of calls collide with an
 // already-in-flight request ID in sessionKey (or with another item in the same
 // batch) and registers all of them if valid. On collision, nothing is registered
-// and the offending raw JSON-RPC id is returned.
+// and the offending jsonrpc.ID is returned.
 func (h *mcpTransportHandler) tryRegisterActiveCalls(
 	sessionKey string,
 	calls []preparedLegacyCall,
-) (json.RawMessage, bool) {
+) (jsonrpc.ID, bool) {
 	h.callsMu.Lock()
 	defer h.callsMu.Unlock()
 
-	seenInBatch := make(map[string]struct{}, len(calls))
+	seenInBatch := make(map[jsonrpc.ID]struct{}, len(calls))
 	for _, c := range calls {
-		if _, dupBatch := seenInBatch[c.canonicalID]; dupBatch {
-			return c.rawID, false
+		if _, dupBatch := seenInBatch[c.id]; dupBatch {
+			return c.id, false
 		}
-		seenInBatch[c.canonicalID] = struct{}{}
+		seenInBatch[c.id] = struct{}{}
 
-		key := activeCallKey{sessionKey: sessionKey, requestID: c.canonicalID}
+		key := activeCallKey{sessionKey: sessionKey, requestID: c.id}
 		if _, exists := h.activeCalls[key]; exists {
-			return c.rawID, false
+			return c.id, false
 		}
 	}
 
 	for _, c := range calls {
-		key := activeCallKey{sessionKey: sessionKey, requestID: c.canonicalID}
+		key := activeCallKey{sessionKey: sessionKey, requestID: c.id}
 		h.activeCalls[key] = c.cancel
 	}
-	return nil, true
+	return jsonrpc.ID{}, true
 }
 
 func (h *mcpTransportHandler) unregisterActiveCalls(sessionKey string, calls []preparedLegacyCall) {
 	h.callsMu.Lock()
 	defer h.callsMu.Unlock()
 	for _, c := range calls {
-		delete(h.activeCalls, activeCallKey{sessionKey: sessionKey, requestID: c.canonicalID})
+		delete(h.activeCalls, activeCallKey{sessionKey: sessionKey, requestID: c.id})
 	}
 }
 
-func (h *mcpTransportHandler) cancelActiveCalls(sessionKey string, cancelIDs []string) {
+func (h *mcpTransportHandler) cancelActiveCalls(sessionKey string, cancelIDs []jsonrpc.ID) {
 	var toCancel []context.CancelFunc
 	h.callsMu.Lock()
 	for _, cid := range cancelIDs {
@@ -655,20 +782,19 @@ func (h *mcpTransportHandler) cancelActiveCalls(sessionKey string, cancelIDs []s
 	}
 }
 
-func writeDuplicateRequestIDError(w http.ResponseWriter, rawID json.RawMessage) {
-	var idVal any
-	_ = json.Unmarshal(rawID, &idVal)
-	payload, _ := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      idVal,
-		"error": map[string]any{
-			"code":    -32600,
-			"message": fmt.Sprintf("duplicate in-flight request ID %v", idVal),
+func writeDuplicateRequestIDError(w http.ResponseWriter, dupID jsonrpc.ID) {
+	resp := &jsonrpc.Response{
+		ID: dupID,
+		Error: &jsonrpc.Error{
+			Code:    jsonrpc.CodeInvalidRequest,
+			Message: fmt.Sprintf("duplicate in-flight request ID %v", dupID.Raw()),
 		},
-	})
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusBadRequest)
-	_, _ = w.Write(payload)
+	if payload, err := jsonrpc.EncodeMessage(resp); err == nil {
+		_, _ = w.Write(payload)
+	}
 }
 
 func (h *mcpTransportHandler) activeCallCount() int {
@@ -775,9 +901,9 @@ func readBoundedBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	return body, true
 }
 
-func bindHTTPDisconnectContext(r *http.Request, onValidated func()) func() {
+func bindHTTPDisconnectContext(r *http.Request) func() {
 	r.Header.Del(middleware.InternalRequestIDHeader)
-	internalReqID := middleware.RegisterRequestContextWithHook(r.Context(), onValidated)
+	internalReqID := middleware.RegisterRequestContext(r.Context())
 	r.Header.Set(middleware.InternalRequestIDHeader, internalReqID)
 	return func() {
 		middleware.UnregisterRequestContext(internalReqID)
@@ -798,20 +924,21 @@ func (h *mcpTransportHandler) serveLegacySessionPOST(
 		return
 	}
 
-	rewritten, calls, cancelIDs := prepareLegacySessionPayload(r.Context(), body)
-	defer func() {
-		for _, c := range calls {
-			if c.metaToken != "" {
-				middleware.UnregisterRequestContext(c.metaToken)
-			}
-			c.cancel()
-		}
-	}()
+	protocolVersion := r.Header.Get(mcpProtocolVersionHeader)
+	rewritten, calls, cancelIDs, valid := prepareLegacySessionPayload(r.Context(), protocolVersion, body)
+	if !valid {
+		// Malformed JSON-RPC payload or invalid batch item: delegate to go-sdk to
+		// produce its exact 400 response without registering calls or firing cancellations.
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		h.statelessHandler.ServeHTTP(w, r)
+		return
+	}
+	defer cleanupPreparedCalls(calls)
 
 	// Pure notification or response POST (e.g. notifications/cancelled): let go-sdk
-	// validate headers, protocol version, and every batch item first before cancelling.
+	// serve 202 first and apply only strictly validated cancellation IDs.
 	if len(calls) == 0 {
-		cleanupHTTP := bindHTTPDisconnectContext(r, nil)
+		cleanupHTTP := bindHTTPDisconnectContext(r)
 		defer cleanupHTTP()
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		sw := &statusCapturingWriter{ResponseWriter: w}
@@ -824,21 +951,18 @@ func (h *mcpTransportHandler) serveLegacySessionPOST(
 
 	// Atomically reject duplicate request IDs (intra-batch or already in flight on
 	// this session) before registering anything or firing cancellations.
-	if dupRawID, ok := h.tryRegisterActiveCalls(sessionID, calls); !ok {
-		writeDuplicateRequestIDError(w, dupRawID)
+	if dupID, ok := h.tryRegisterActiveCalls(sessionID, calls); !ok {
+		writeDuplicateRequestIDError(w, dupID)
 		return
 	}
 	defer h.unregisterActiveCalls(sessionID, calls)
 
-	// Defer mixed-batch cancellation until go-sdk validates the ENTIRE batch and
-	// dispatches its first message into MCPAuthMiddleware.
-	var onValidated func()
+	// Whole batch and each notifications/cancelled item are now verified valid.
 	if len(cancelIDs) > 0 {
-		onValidated = func() {
-			h.cancelActiveCalls(sessionID, cancelIDs)
-		}
+		h.cancelActiveCalls(sessionID, cancelIDs)
 	}
-	cleanupHTTP := bindHTTPDisconnectContext(r, onValidated)
+
+	cleanupHTTP := bindHTTPDisconnectContext(r)
 	defer cleanupHTTP()
 
 	r.Body = io.NopCloser(bytes.NewReader(rewritten))
@@ -857,7 +981,7 @@ func (h *mcpTransportHandler) servePOST(w http.ResponseWriter, r *http.Request) 
 	// Modern >= 2026-07-28 requests and server/discover use stream disconnect for
 	// cancellation and never share an activeCalls namespace across sessionless clients.
 	if isModernOrDiscoverPayload(r.Header, body) {
-		cleanupHTTP := bindHTTPDisconnectContext(r, nil)
+		cleanupHTTP := bindHTTPDisconnectContext(r)
 		defer cleanupHTTP()
 		h.statelessHandler.ServeHTTP(w, r)
 		return
@@ -875,7 +999,7 @@ func (h *mcpTransportHandler) servePOST(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if isLegacyInitializePayload(body) {
-		cleanupHTTP := bindHTTPDisconnectContext(r, nil)
+		cleanupHTTP := bindHTTPDisconnectContext(r)
 		defer cleanupHTTP()
 		iw := &initializeSessionHeaderWriter{
 			ResponseWriter: w,
