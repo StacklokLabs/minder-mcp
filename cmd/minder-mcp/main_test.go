@@ -3097,9 +3097,9 @@ func TestHTTPSubprocessPartialRequestShutdown(t *testing.T) {
 					require.NoError(t, waitErr,
 						"expected exit code 0 on %s (%s); stderr: %s",
 						tc.name, sc.name, stderrBuf.String())
-					assert.Less(t, time.Since(sigStart), 500*time.Millisecond,
+					assert.Less(t, time.Since(sigStart), 1500*time.Millisecond,
 						"%s must not delay %s shutdown", sc.name, tc.name)
-				case <-time.After(2 * time.Second):
+				case <-time.After(3 * time.Second):
 					_ = cmd.Process.Kill()
 					t.Fatalf("HTTP shutdown stalled on %s after %s; stderr: %s",
 						sc.name, tc.name, stderrBuf.String())
@@ -3110,5 +3110,146 @@ func TestHTTPSubprocessPartialRequestShutdown(t *testing.T) {
 				assert.NotContains(t, stderrOut, "context deadline exceeded")
 			})
 		}
+	}
+}
+
+func TestHTTPShutdownPreservesCompletedInitializeResponse(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name              string
+		body              string
+		headers           map[string]string
+		expectSessionHdr  bool
+		expectFieldInBody string
+	}{
+		{
+			name: "initialize_2025-11-25",
+			body: `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"shutdown-race-client","version":"1.0"}}}`,
+			headers: map[string]string{
+				"Content-Type": "application/json",
+				"Accept":       "application/json, text/event-stream",
+			},
+			expectSessionHdr:  true,
+			expectFieldInBody: `"minder-mcp"`,
+		},
+		{
+			name: "server_discover_2026-07-28",
+			body: `{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`,
+			headers: map[string]string{
+				"Content-Type":         "application/json",
+				"Accept":               "application/json, text/event-stream",
+				"MCP-Protocol-Version": "2026-07-28",
+				"Mcp-Method":           "server/discover",
+			},
+			expectSessionHdr:  false,
+			expectFieldInBody: `"2026-07-28"`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			serverCtx, triggerShutdown := context.WithCancel(context.Background())
+			defer triggerShutdown()
+
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			cfg := &config.Config{
+				Minder: config.MinderConfig{
+					AuthToken: "test-token",
+					Host:      "localhost",
+					Port:      443,
+				},
+				MCP: config.MCPConfig{
+					EndpointPath: "/mcp",
+				},
+			}
+
+			mcpServer := newMCPServerWithShutdown(serverCtx, cfg, logger, nil)
+			tl := tools.New(cfg, logger)
+			defer tl.Close()
+			tl.Register(mcpServer)
+			resources.New(logger).Register(mcpServer)
+
+			innerHandler := newHTTPHandler(cfg, logger, mcpServer)
+			connTracker := newHTTPConnTracker()
+
+			// Deterministically trigger shutdown AFTER innerHandler wrote the HTTP 200
+			// JSON result to w, BEFORE connTracker.WrapHandler returns to net/http.
+			hookedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				innerHandler.ServeHTTP(w, r)
+				triggerShutdown()
+				deadline := time.Now().Add(time.Second)
+				for !connTracker.isClosing() && time.Now().Before(deadline) {
+					time.Sleep(time.Millisecond)
+				}
+			})
+
+			httpPort := reserveFreeTCPPort(t)
+			srv := &http.Server{
+				Addr:              fmt.Sprintf("127.0.0.1:%d", httpPort),
+				Handler:           connTracker.WrapHandler(hookedHandler),
+				ReadHeaderTimeout: 10 * time.Second,
+				ConnState:         connTracker.OnConnState,
+				ConnContext:       connTracker.ConnContext,
+				BaseContext: func(_ net.Listener) context.Context {
+					return serverCtx
+				},
+			}
+
+			listening := make(chan struct{})
+			runErrCh := make(chan error, 1)
+			go func() {
+				runErrCh <- runHTTP(serverCtx, srv, connTracker, func() {
+					close(listening)
+				})
+			}()
+
+			select {
+			case <-listening:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for runHTTP listener")
+			}
+
+			reqCtx, cancelReq := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancelReq()
+
+			req, err := http.NewRequestWithContext(
+				reqCtx,
+				http.MethodPost,
+				fmt.Sprintf("http://127.0.0.1:%d/mcp", httpPort),
+				bytes.NewBufferString(tc.body),
+			)
+			require.NoError(t, err)
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+
+			resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+			require.NoError(t, err)
+			rawBody, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+
+			require.NoError(t, readErr, "completed response must not return unexpected EOF during shutdown")
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			require.NotEmpty(t, rawBody, "completed response body must not be truncated during shutdown")
+
+			var rpcResp map[string]any
+			require.NoError(t, json.Unmarshal(rawBody, &rpcResp), "invalid JSON body: %q", string(rawBody))
+			assert.Equal(t, "2.0", rpcResp["jsonrpc"])
+			assert.NotNil(t, rpcResp["result"])
+			assert.Contains(t, string(rawBody), tc.expectFieldInBody)
+			if tc.expectSessionHdr {
+				assert.NotEmpty(t, resp.Header.Get("Mcp-Session-Id"))
+			}
+
+			select {
+			case runErr := <-runErrCh:
+				require.NoError(t, runErr)
+			case <-time.After(2 * time.Second):
+				t.Fatal("runHTTP did not exit cleanly after shutdown")
+			}
+		})
 	}
 }

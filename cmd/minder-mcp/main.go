@@ -49,19 +49,35 @@ func parseFlags(args []string, cfg *config.Config, stderr io.Writer) error {
 const (
 	stdioShutdownGracePeriod = 25 * time.Millisecond
 	httpShutdownTimeout      = 10 * time.Second
-	httpHandlerWriteGrace    = 200 * time.Millisecond
+	httpHandlerWriteGrace    = 2 * time.Second
 )
 
 type connContextKey struct{}
 
 type trackedConn struct {
-	inHandler int
+	serving     bool
+	readingBody bool
+}
+
+type trackedBodyReader struct {
+	io.ReadCloser
+	onEOF func()
+	once  sync.Once
+}
+
+func (b *trackedBodyReader) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if errors.Is(err, io.EOF) {
+		b.once.Do(b.onEOF)
+	}
+	return n, err
 }
 
 // httpConnTracker tracks live HTTP server connections across all net/http
 // states so signal shutdown can immediately close connections waiting outside
-// ServeHTTP (StateNew, StateIdle, or StateActive mid-header reads) and unblock
-// connections stalled on request body reads or response writes inside ServeHTTP.
+// request handling (StateNew, StateIdle, or StateActive mid-header reads),
+// interrupt incomplete request body uploads, and let completed handlers finish
+// flushing their full HTTP response via net/http's finishRequest.
 type httpConnTracker struct {
 	mu      sync.Mutex
 	closing bool
@@ -82,68 +98,84 @@ func (t *httpConnTracker) WrapHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, _ := r.Context().Value(connContextKey{}).(net.Conn)
 		if conn != nil {
-			t.enterHandler(conn)
-			defer func() {
-				if t.leaveHandler(conn) {
-					// During shutdown, hijack and close the socket after flushing any
-					// buffered response so net/http skips its 500ms rstAvoidanceDelay
-					// sleep when an aborted request had unread body bytes.
-					if rwc, buf, err := http.NewResponseController(w).Hijack(); err == nil {
-						if buf != nil {
-							_ = buf.Flush()
-						}
-						_ = rwc.Close()
-						return
-					}
-					_ = conn.Close()
+			hasBody := r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0
+			t.enterHandler(conn, hasBody)
+			if hasBody {
+				r.Body = &trackedBodyReader{
+					ReadCloser: r.Body,
+					onEOF: func() {
+						t.markBodyReadComplete(conn)
+					},
 				}
-			}()
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-func (t *httpConnTracker) enterHandler(conn net.Conn) {
+func (t *httpConnTracker) enterHandler(conn net.Conn, hasBody bool) {
 	t.mu.Lock()
 	tc := t.conns[conn]
 	if tc == nil {
 		tc = &trackedConn{}
 		t.conns[conn] = tc
 	}
-	tc.inHandler++
+	tc.serving = true
+	tc.readingBody = hasBody
 	closing := t.closing
 	t.mu.Unlock()
 
 	if closing {
 		now := time.Now()
-		_ = conn.SetReadDeadline(now)
+		if hasBody {
+			_ = conn.SetReadDeadline(now)
+		}
 		_ = conn.SetWriteDeadline(now.Add(httpHandlerWriteGrace))
 	}
 }
 
-func (t *httpConnTracker) leaveHandler(conn net.Conn) bool {
+func (t *httpConnTracker) markBodyReadComplete(conn net.Conn) {
 	t.mu.Lock()
 	if tc := t.conns[conn]; tc != nil {
-		tc.inHandler--
-		if t.closing && tc.inHandler <= 0 {
-			delete(t.conns, conn)
-		}
+		tc.readingBody = false
 	}
-	closing := t.closing
 	t.mu.Unlock()
-	return closing
+}
+
+func (t *httpConnTracker) isClosing() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.closing
 }
 
 func (t *httpConnTracker) OnConnState(conn net.Conn, state http.ConnState) {
 	switch state {
-	case http.StateNew, http.StateActive, http.StateIdle:
+	case http.StateNew, http.StateIdle:
 		t.mu.Lock()
 		tc := t.conns[conn]
 		if tc == nil {
 			tc = &trackedConn{}
 			t.conns[conn] = tc
 		}
-		closeNow := t.closing && tc.inHandler == 0
+		tc.serving = false
+		tc.readingBody = false
+		closeNow := t.closing
+		if closeNow {
+			delete(t.conns, conn)
+		}
+		t.mu.Unlock()
+
+		if closeNow {
+			_ = conn.Close()
+		}
+	case http.StateActive:
+		t.mu.Lock()
+		tc := t.conns[conn]
+		if tc == nil {
+			tc = &trackedConn{}
+			t.conns[conn] = tc
+		}
+		closeNow := t.closing && !tc.serving
 		if closeNow {
 			delete(t.conns, conn)
 		}
@@ -163,14 +195,18 @@ func (t *httpConnTracker) AbortPendingForShutdown() {
 	t.mu.Lock()
 	t.closing = true
 	var toClose []net.Conn
-	var inFlight []net.Conn
+	var readingBody []net.Conn
+	var writingResp []net.Conn
 	for conn, tc := range t.conns {
-		if tc.inHandler == 0 {
+		if !tc.serving {
 			toClose = append(toClose, conn)
 			delete(t.conns, conn)
-		} else {
-			inFlight = append(inFlight, conn)
+			continue
 		}
+		if tc.readingBody {
+			readingBody = append(readingBody, conn)
+		}
+		writingResp = append(writingResp, conn)
 	}
 	t.mu.Unlock()
 
@@ -178,8 +214,10 @@ func (t *httpConnTracker) AbortPendingForShutdown() {
 	for _, conn := range toClose {
 		_ = conn.Close()
 	}
-	for _, conn := range inFlight {
+	for _, conn := range readingBody {
 		_ = conn.SetReadDeadline(now)
+	}
+	for _, conn := range writingResp {
 		_ = conn.SetWriteDeadline(now.Add(httpHandlerWriteGrace))
 	}
 }
