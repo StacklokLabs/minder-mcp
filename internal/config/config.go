@@ -32,6 +32,7 @@ type MinderConfig struct {
 
 // MCPConfig holds MCP server configuration.
 type MCPConfig struct {
+	Stdio                      bool
 	Port                       int
 	EndpointPath               string
 	DisableLocalhostProtection bool
@@ -53,6 +54,7 @@ func LoadWithReader(getEnv EnvReader) *Config {
 			Insecure:  getEnvBool(getEnv, "MINDER_INSECURE", false),
 		},
 		MCP: MCPConfig{
+			Stdio:                      getEnvBool(getEnv, "MCP_STDIO", false),
 			Port:                       getEnvInt(getEnv, "MCP_PORT", 8080),
 			EndpointPath:               getEnvDefault(getEnv, "MCP_ENDPOINT_PATH", "/mcp"),
 			DisableLocalhostProtection: getEnvBool(getEnv, "MCP_DISABLE_LOCALHOST_PROTECTION", false),
@@ -64,6 +66,9 @@ func LoadWithReader(getEnv EnvReader) *Config {
 func (c *Config) Validate() error {
 	if c.Minder.Host == "" {
 		return errors.New("MINDER_SERVER_HOST is required")
+	}
+	if c.MCP.Stdio && c.Minder.AuthToken == "" {
+		return errors.New("MINDER_AUTH_TOKEN is required when running with --stdio")
 	}
 	return nil
 }

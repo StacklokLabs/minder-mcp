@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -207,5 +208,51 @@ func TestMCPAuthMiddleware(t *testing.T) {
 				t.Errorf("captured token = %q, want %q", captured, tt.wantToken)
 			}
 		})
+	}
+}
+
+func TestMCPAuthMiddlewareWithShutdown(t *testing.T) {
+	t.Parallel()
+
+	shutdownCtx, cancel := context.WithCancel(context.Background())
+	tracker := NewInflightTracker()
+	mw := MCPAuthMiddlewareWithShutdown(shutdownCtx, "fallback-token", tracker)
+
+	entered := make(chan struct{})
+	handlerDone := make(chan error, 1)
+
+	handler := mw(func(ctx context.Context, _ string, _ mcp.Request) (mcp.Result, error) {
+		close(entered)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+
+	go func() {
+		_, err := handler(context.Background(), "tools/call", &mcp.CallToolRequest{})
+		handlerDone <- err
+	}()
+
+	<-entered
+	cancel()
+
+	waitDone := make(chan struct{})
+	go func() {
+		tracker.CloseAndWait()
+		close(waitDone)
+	}()
+
+	select {
+	case <-waitDone:
+	case <-time.After(time.Second):
+		t.Fatal("CloseAndWait did not unblock after shutdown context cancelled")
+	}
+
+	if err := <-handlerDone; err == nil {
+		t.Fatal("expected cancelled error from in-flight handler")
+	}
+
+	// Subsequent requests after CloseAndWait must be rejected immediately
+	if _, err := handler(context.Background(), "tools/call", &mcp.CallToolRequest{}); err == nil {
+		t.Fatal("expected error for request after shutdown")
 	}
 }

@@ -1,12 +1,12 @@
 # Minder MCP Server
 
-An MCP (Model Context Protocol) server that exposes Minder's read operations via streaming HTTP transport.
+An MCP (Model Context Protocol) server that exposes Minder's read operations via Streamable HTTP and stdio transports.
 
 ## Features
 
 - Read-only access to Minder resources through MCP tools
 - Supports authentication via HTTP header or environment variable
-- Streaming HTTP transport with heartbeat support (stateless `Mcp-Session-Id` operation across replicas; note that while ordinary requests work behind non-sticky load balancers, explicit legacy `notifications/cancelled` requests only cancel in-flight calls on the replica executing the call)
+- Streamable HTTP transport (default) with heartbeat support (stateless `Mcp-Session-Id` operation across replicas; note that while ordinary requests work behind non-sticky load balancers, explicit legacy `notifications/cancelled` requests only cancel in-flight calls on the replica executing the call) and stdio transport (`--stdio`)
 - **Compliance Dashboard**: Interactive UI served as an MCP resource for MCP Apps-enabled clients
 
 ## Installation
@@ -27,10 +27,11 @@ The server is configured via environment variables:
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `MINDER_AUTH_TOKEN` | Static auth token (fallback) | - |
+| `MINDER_AUTH_TOKEN` | Static auth token (fallback in HTTP mode; required with `--stdio`) | - |
 | `MINDER_SERVER_HOST` | Minder GRPC host (required) | `` |
 | `MINDER_SERVER_PORT` | Minder GRPC port | `443` |
 | `MINDER_INSECURE` | Allow insecure connections | `false` |
+| `MCP_STDIO` | Run MCP server over stdio transport (overridden by `--stdio` flag) | `false` |
 | `MCP_PORT` | MCP HTTP server port | `8080` |
 | `MCP_ENDPOINT_PATH` | MCP endpoint path | `/mcp` |
 | `MCP_DISABLE_LOCALHOST_PROTECTION` | Disable loopback `Host` header DNS-rebinding check (e.g., for Docker/tunnels) | `false` |
@@ -40,8 +41,8 @@ The server is configured via environment variables:
 
 The server supports two authentication methods (in priority order):
 
-1. **Authorization Header**: Pass a Bearer token in the HTTP `Authorization` header
-2. **Environment Variable**: Set `MINDER_AUTH_TOKEN` as a fallback
+1. **Authorization Header** (HTTP mode): Pass a Bearer token in the HTTP `Authorization` header
+2. **Environment Variable**: Set `MINDER_AUTH_TOKEN` (used as fallback in HTTP mode, and required when running with `--stdio`)
 
 ## Available Tools
 
@@ -97,12 +98,53 @@ An interactive compliance dashboard that displays real-time compliance status ac
 ### Running the Server
 
 ```bash
-# Using environment variable for auth
+# Using environment variable for auth (Streamable HTTP mode, default)
+export MINDER_SERVER_HOST="api.stacklok.com"
 export MINDER_AUTH_TOKEN="your-token-here"
 task run
 
 # Or run the binary directly
 ./bin/minder-mcp
+
+# Run over stdio transport (requires MINDER_AUTH_TOKEN)
+./bin/minder-mcp --stdio
+```
+
+### MCP Client Configuration (stdio)
+
+For clients that use the `"mcpServers"` configuration format (such as Claude Desktop's `claude_desktop_config.json`, Cursor's `~/.cursor/mcp.json`, or GitHub Copilot CLI's `~/.copilot/mcp-config.json`):
+
+```json
+{
+  "mcpServers": {
+    "minder": {
+      "command": "minder-mcp",
+      "args": ["--stdio"],
+      "env": {
+        "MINDER_SERVER_HOST": "api.stacklok.com",
+        "MINDER_AUTH_TOKEN": "your-token-here"
+      }
+    }
+  }
+}
+```
+
+For VS Code's workspace `.vscode/mcp.json` (or user-level `mcp.json`), which uses `"servers"` and `"type": "stdio"`:
+
+```json
+{
+  "servers": {
+    "minder": {
+      "type": "stdio",
+      "command": "minder-mcp",
+      "args": ["--stdio"],
+      "env": {
+        "MINDER_SERVER_HOST": "api.stacklok.com",
+        "MINDER_AUTH_TOKEN": "your-token-here"
+      }
+    }
+  }
+}
 ```
 
 ### Development

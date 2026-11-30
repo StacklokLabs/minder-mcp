@@ -31,6 +31,9 @@ func TestLoadWithReader_Defaults(t *testing.T) {
 	if cfg.Minder.Insecure != false {
 		t.Errorf("Insecure = %v, want false", cfg.Minder.Insecure)
 	}
+	if cfg.MCP.Stdio != false {
+		t.Errorf("MCP.Stdio = %v, want false", cfg.MCP.Stdio)
+	}
 	if cfg.MCP.Port != 8080 {
 		t.Errorf("MCP.Port = %d, want %d", cfg.MCP.Port, 8080)
 	}
@@ -51,6 +54,7 @@ func TestLoadWithReader_CustomValues(t *testing.T) {
 		"MINDER_SERVER_HOST":               "localhost",
 		"MINDER_SERVER_PORT":               "9090",
 		"MINDER_INSECURE":                  "true",
+		"MCP_STDIO":                        "true",
 		"MCP_PORT":                         "3000",
 		"MCP_ENDPOINT_PATH":                "/api/mcp",
 		"MCP_DISABLE_LOCALHOST_PROTECTION": "true",
@@ -72,6 +76,9 @@ func TestLoadWithReader_CustomValues(t *testing.T) {
 	}
 	if cfg.Minder.Insecure != true {
 		t.Errorf("Insecure = %v, want true", cfg.Minder.Insecure)
+	}
+	if cfg.MCP.Stdio != true {
+		t.Errorf("MCP.Stdio = %v, want true", cfg.MCP.Stdio)
 	}
 	if cfg.MCP.Port != 3000 {
 		t.Errorf("MCP.Port = %d, want %d", cfg.MCP.Port, 3000)
@@ -269,15 +276,19 @@ func TestConfig_Validate(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name    string
-		cfg     *Config
-		wantErr bool
+		name        string
+		cfg         *Config
+		wantErr     bool
+		errContains string
 	}{
 		{
-			name: "valid config with host",
+			name: "valid HTTP config with host and no auth token",
 			cfg: &Config{
 				Minder: MinderConfig{
 					Host: "api.example.com",
+				},
+				MCP: MCPConfig{
+					Stdio: false,
 				},
 			},
 			wantErr: false,
@@ -289,7 +300,47 @@ func TestConfig_Validate(t *testing.T) {
 					Host: "",
 				},
 			},
-			wantErr: true,
+			wantErr:     true,
+			errContains: "MINDER_SERVER_HOST is required",
+		},
+		{
+			name: "valid stdio config with host and auth token",
+			cfg: &Config{
+				Minder: MinderConfig{
+					Host:      "api.example.com",
+					AuthToken: "test-token",
+				},
+				MCP: MCPConfig{
+					Stdio: true,
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "invalid stdio config without auth token",
+			cfg: &Config{
+				Minder: MinderConfig{
+					Host: "api.example.com",
+				},
+				MCP: MCPConfig{
+					Stdio: true,
+				},
+			},
+			wantErr:     true,
+			errContains: "MINDER_AUTH_TOKEN is required when running with --stdio",
+		},
+		{
+			name: "invalid stdio config without host",
+			cfg: &Config{
+				Minder: MinderConfig{
+					AuthToken: "test-token",
+				},
+				MCP: MCPConfig{
+					Stdio: true,
+				},
+			},
+			wantErr:     true,
+			errContains: "MINDER_SERVER_HOST is required",
 		},
 	}
 
@@ -299,6 +350,10 @@ func TestConfig_Validate(t *testing.T) {
 			err := tt.cfg.Validate()
 			if (err != nil) != tt.wantErr {
 				t.Errorf("Validate() error = %v, wantErr %v", err, tt.wantErr)
+				return
+			}
+			if tt.errContains != "" && err.Error() != tt.errContains {
+				t.Errorf("Validate() error = %q, want %q", err.Error(), tt.errContains)
 			}
 		})
 	}
