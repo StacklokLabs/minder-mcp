@@ -1992,7 +1992,7 @@ func TestHTTPHandlerNumericRequestIDNormalization(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = lis.Close() }()
 
-	projSrv := newPerProjectBlockingServer("proj-int", "proj-float")
+	projSrv := newPerProjectBlockingServer("proj-int", "proj-float", "proj-big")
 	grpcSrv := grpc.NewServer()
 	minderv1.RegisterHealthServiceServer(grpcSrv, projSrv)
 	minderv1.RegisterProjectsServiceServer(grpcSrv, projSrv)
@@ -2120,7 +2120,41 @@ func TestHTTPHandlerNumericRequestIDNormalization(t *testing.T) {
 		t.Fatal("requestId=2 did not cancel in-flight id=2.0")
 	}
 	<-call2Done
-	assert.Equal(t, 0, transportHandler.activeCallCount())
+
+	// 4. Exact 64-bit integer IDs above 2^53 (9007199254740993 vs 9007199254740992, go-sdk v1.9.0 #1401)
+	callBigDone := make(chan struct{})
+	go func() {
+		defer close(callBigDone)
+		doPOST(`{"jsonrpc":"2.0","id":9007199254740993,"method":"tools/call","params":{"name":"minder_list_projects","arguments":{"project_id":"proj-big"}}}`)
+	}()
+
+	select {
+	case <-projSrv.entered["proj-big"]:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for id=9007199254740993 to enter Minder")
+	}
+
+	// Neighbouring integer 9007199254740992 (2^53) must NOT cancel 9007199254740993 (2^53+1)
+	wrongBigStatus, _ := doPOST(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9007199254740992}}`)
+	assert.Equal(t, http.StatusAccepted, wrongBigStatus)
+	select {
+	case <-projSrv.cancelled["proj-big"]:
+		t.Fatal("requestId=9007199254740992 must not cancel distinct id=9007199254740993")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Exact integer 9007199254740993 MUST cancel 9007199254740993
+	exactBigStatus, _ := doPOST(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9007199254740993}}`)
+	assert.Equal(t, http.StatusAccepted, exactBigStatus)
+	select {
+	case <-projSrv.cancelled["proj-big"]:
+	case <-time.After(2 * time.Second):
+		t.Fatal("requestId=9007199254740993 did not cancel in-flight id=9007199254740993")
+	}
+	<-callBigDone
+	assert.Eventually(t, func() bool {
+		return transportHandler.activeCallCount() == 0
+	}, time.Second, time.Millisecond)
 }
 
 func TestHTTPHandlerInvalidCancelNotificationsIgnored(t *testing.T) {

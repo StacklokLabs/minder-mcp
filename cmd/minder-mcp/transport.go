@@ -169,16 +169,19 @@ func isJSONRPCResponseOnly(body []byte) bool {
 	return true
 }
 
-// parseCanonicalRequestID decodes a raw JSON-RPC request ID using the same
-// rules as go-sdk's jsonrpc.DecodeMessage + jsonrpc.MakeID so equivalent numeric
-// encodings (e.g. 1, 1.0, 1e0, or -0, 0, 0.0) normalize to identical jsonrpc.ID values.
+// parseCanonicalRequestID decodes a raw JSON-RPC request ID using json.Number +
+// jsonrpc.MakeID (matching go-sdk v1.9.0's jsonrpc.DecodeMessage and canceller)
+// so integer IDs above 2^53 stay exact and equivalent numeric encodings (e.g.
+// 1, 1.0, 1e0, or -0, 0, 0.0) normalize to identical jsonrpc.ID values.
 func parseCanonicalRequestID(raw json.RawMessage) (jsonrpc.ID, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return jsonrpc.ID{}, false
 	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
 	var v any
-	if err := json.Unmarshal(trimmed, &v); err != nil {
+	if err := dec.Decode(&v); err != nil || dec.More() {
 		return jsonrpc.ID{}, false
 	}
 	id, err := jsonrpc.MakeID(v)
