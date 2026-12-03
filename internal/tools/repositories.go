@@ -60,16 +60,11 @@ func (t *Tools) listRepositories(ctx context.Context, input listRepositoriesInpu
 			return newToolResultError(MapGRPCError(err)), nil
 		}
 
-		result := map[string]any{
-			keyResults: resp.Results,
-		}
-		if resp.Cursor != "" {
-			result[keyNextCursor] = resp.Cursor
-			result[keyHasMore] = true
-		} else {
-			result[keyHasMore] = false
-		}
-		return marshalResult(result)
+		return marshalResult(listPage[*minderv1.Repository]{
+			HasMore:    resp.Cursor != "",
+			NextCursor: resp.Cursor,
+			Results:    resp.Results,
+		})
 	}
 
 	// Multi-project aggregation - pagination not supported
@@ -94,12 +89,7 @@ func (t *Tools) listRepositories(ctx context.Context, input listRepositoriesInpu
 		return newToolResultError(MapGRPCError(err)), nil
 	}
 
-	result := map[string]any{
-		keyResults: repos,
-		keyHasMore: false,
-	}
-
-	return marshalResult(result)
+	return marshalResult(listPage[*minderv1.Repository]{Results: repos})
 }
 
 func (t *Tools) getRepository(ctx context.Context, input getRepositoryInput) (*mcp.CallToolResult, error) {

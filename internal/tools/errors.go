@@ -35,7 +35,11 @@ func marshalResult(v any) (*mcp.CallToolResult, error) {
 	if err != nil {
 		return newToolResultError("failed to marshal response: " + err.Error()), nil
 	}
-	return newToolResultText(string(data)), nil
+	res := newToolResultText(string(data))
+	// The same JSON as structured content, which the tool's output schema
+	// describes. json.RawMessage avoids encoding the value a second time.
+	res.StructuredContent = json.RawMessage(data)
+	return res, nil
 }
 
 // MapGRPCError converts a gRPC error to a user-friendly error message.
