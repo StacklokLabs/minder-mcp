@@ -5,11 +5,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
+	"reflect"
 	"strings"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
+	minderv1 "github.com/mindersec/minder/pkg/api/protobuf/go/minder/v1"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/stacklok/minder-mcp/internal/config"
 	"github.com/stacklok/minder-mcp/internal/middleware"
@@ -36,11 +40,157 @@ const (
 
 	descProjectScopeName = "Project scope. Only valid with name lookup"
 	descPaginationCursor = "Cursor from previous response for pagination. Omit for first page"
-
-	keyResults    = "results"
-	keyHasMore    = "has_more"
-	keyNextCursor = "next_cursor"
 )
+
+// listPage is the result of a list tool that can page through one project. Its
+// fields are in alphabetical order, so the JSON keys keep the order of the map
+// these tools returned before.
+type listPage[T any] struct {
+	HasMore    bool   `json:"has_more"`
+	NextCursor string `json:"next_cursor,omitempty"`
+	Results    []T    `json:"results"`
+}
+
+// resultList is the result of a list tool without pagination information.
+type resultList[T any] struct {
+	Results []T `json:"results"`
+}
+
+// The results of the list tools that return one kind of object. Every tool
+// result is a JSON object, which MCP clients on protocol versions before
+// 2026-07-28 require of structuredContent and outputSchema. The keys follow the
+// matching Minder List*Response, except artifacts: ListArtifactsResponse uses
+// "results", which the compliance dashboard reads as a repository list.
+type (
+	projectList struct {
+		Projects []*minderv1.Project `json:"projects"`
+	}
+	profileList struct {
+		Profiles []*minderv1.Profile `json:"profiles"`
+	}
+	ruleTypeList struct {
+		RuleTypes []*minderv1.RuleType `json:"rule_types"`
+	}
+	dataSourceList struct {
+		DataSources []*minderv1.DataSource `json:"data_sources"`
+	}
+	artifactList struct {
+		Artifacts []*minderv1.Artifact `json:"artifacts"`
+	}
+)
+
+// nonNil returns an empty slice for nil, so a list encodes as [] rather than null.
+func nonNil[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}
+
+// JSON Schema type names used in selfMarshalingTypes.
+const (
+	jsonArray  = "array"
+	jsonObject = "object"
+	jsonString = "string"
+)
+
+// anyJSONValue matches any JSON value. The types are listed because, for a
+// *structpb.Value field, For adds "null" to the type list, and an empty list
+// would then allow only null.
+var anyJSONValue = []string{"null", "boolean", "number", jsonString, jsonArray, jsonObject}
+
+// selfMarshalingTypes are the types in tool results whose MarshalJSON writes
+// something other than their Go fields, which is what jsonschema.For would
+// describe: structpb values encode as plain JSON, and Minder's severity and
+// release phase enums encode as their names.
+var selfMarshalingTypes = map[reflect.Type]*jsonschema.Schema{
+	reflect.TypeFor[structpb.Struct]():               {Type: jsonObject},
+	reflect.TypeFor[structpb.ListValue]():            {Type: jsonArray},
+	reflect.TypeFor[structpb.Value]():                {Types: anyJSONValue},
+	reflect.TypeFor[minderv1.Severity_Value]():       {Type: jsonString},
+	reflect.TypeFor[minderv1.RuleTypeReleasePhase](): {Type: jsonString},
+}
+
+// oneofFields lists the protobuf oneof fields in tool results with the wrapper
+// types that implement them. A oneof is a Go interface, which jsonschema.For
+// describes as any value. encoding/json writes the wrapper struct, such as
+// {"Rest": {...}} for DataSource_Rest, or null when the oneof is unset. A
+// oneof whose wrappers hold another oneof is listed after it.
+var oneofFields = []struct {
+	field    reflect.StructField
+	wrappers []reflect.Type
+}{
+	{
+		oneofField[minderv1.RestDataSource_Def]("Body"),
+		[]reflect.Type{
+			reflect.TypeFor[minderv1.RestDataSource_Def_Bodyobj](),
+			reflect.TypeFor[minderv1.RestDataSource_Def_Bodystr](),
+			reflect.TypeFor[minderv1.RestDataSource_Def_BodyFromField](),
+		},
+	},
+	{
+		oneofField[minderv1.DataSource]("Driver"),
+		[]reflect.Type{
+			reflect.TypeFor[minderv1.DataSource_Structured](),
+			reflect.TypeFor[minderv1.DataSource_Rest](),
+		},
+	},
+	{
+		oneofField[minderv1.ProviderParameter]("Parameters"),
+		[]reflect.Type{reflect.TypeFor[minderv1.ProviderParameter_GithubApp]()},
+	},
+	{
+		oneofField[minderv1.DepsType]("EntityType"),
+		[]reflect.Type{
+			reflect.TypeFor[minderv1.DepsType_Repo](),
+			reflect.TypeFor[minderv1.DepsType_Pr](),
+		},
+	},
+}
+
+func oneofField[T any](name string) reflect.StructField {
+	f, ok := reflect.TypeFor[T]().FieldByName(name)
+	if !ok || f.Type.Kind() != reflect.Interface || f.Tag.Get("protobuf_oneof") == "" {
+		panic(fmt.Sprintf("%s.%s is not a oneof field", reflect.TypeFor[T](), name))
+	}
+	return f
+}
+
+// typeSchemas are the schemas jsonschema.For uses for the types it cannot
+// infer from the Go fields.
+var typeSchemas = func() map[reflect.Type]*jsonschema.Schema {
+	m := maps.Clone(selfMarshalingTypes)
+	for _, o := range oneofFields {
+		anyOf := []*jsonschema.Schema{{Type: "null"}}
+		for _, w := range o.wrappers {
+			s, err := jsonschema.ForType(w, &jsonschema.ForOptions{TypeSchemas: m})
+			if err != nil {
+				panic(fmt.Sprintf("inferring schema for %s: %v", w, err))
+			}
+			anyOf = append(anyOf, s)
+		}
+		m[o.field.Type] = &jsonschema.Schema{AnyOf: anyOf}
+	}
+	return m
+}()
+
+// outputSchema infers a tool's output schema from the Go type it returns. The
+// structured content is that value encoded with encoding/json, the same as the
+// text content, so the schema matches what the tool sends.
+func outputSchema[T any]() *jsonschema.Schema {
+	// A pointer result would make the root type ["null", "object"]. Tools never
+	// return a null result (marshalResult turns one into an error), so infer
+	// from the pointed-to type, as go-sdk does for typed outputs.
+	t := reflect.TypeFor[T]()
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	s, err := jsonschema.ForType(t, &jsonschema.ForOptions{TypeSchemas: typeSchemas})
+	if err != nil {
+		panic(fmt.Sprintf("inferring output schema for %s: %v", t, err))
+	}
+	return s
+}
 
 // Tools holds the tool handlers and configuration.
 type Tools struct {
@@ -189,7 +339,8 @@ func (t *Tools) Register(s *mcp.Server) {
 		Description: "List projects accessible to the current user. " +
 			"If project_id is provided, lists child projects of that project. " +
 			"Otherwise, lists all top-level accessible projects.",
-		Annotations: readOnlyAnnotations("List Projects"),
+		Annotations:  readOnlyAnnotations("List Projects"),
+		OutputSchema: outputSchema[projectList](),
 		InputSchema: objectSchema(nil,
 			prop(paramProjectID, stringProp(
 				titleProjectID,
@@ -204,7 +355,8 @@ func (t *Tools) Register(s *mcp.Server) {
 		Description: "List repositories registered with Minder. " +
 			"Returns repository details including ID, name, owner, provider, and registration status. " +
 			"Supports cursor-based pagination.",
-		Annotations: readOnlyAnnotations("List Repositories"),
+		Annotations:  readOnlyAnnotations("List Repositories"),
+		OutputSchema: outputSchema[listPage[*minderv1.Repository]](),
 		InputSchema: objectSchema(nil,
 			prop(paramProjectID, stringProp(
 				titleProjectID,
@@ -227,7 +379,8 @@ func (t *Tools) Register(s *mcp.Server) {
 		Name: "minder_get_repository",
 		Description: "Get a repository by ID or owner/name. " +
 			"Use repository_id for UUID lookup, or provide both owner and name for name lookup.",
-		Annotations: readOnlyAnnotations("Get Repository"),
+		Annotations:  readOnlyAnnotations("Get Repository"),
+		OutputSchema: outputSchema[*minderv1.Repository](),
 		InputSchema: objectSchema(nil,
 			prop("repository_id", stringProp(
 				"Repository ID",
@@ -251,7 +404,8 @@ func (t *Tools) Register(s *mcp.Server) {
 		Name: "minder_list_profiles",
 		Description: "List security profiles configured in Minder. " +
 			"Returns profile names, IDs, and associated rule configurations.",
-		Annotations: readOnlyAnnotations("List Profiles"),
+		Annotations:  readOnlyAnnotations("List Profiles"),
+		OutputSchema: outputSchema[profileList](),
 		InputSchema: objectSchema(nil,
 			prop(paramProjectID, stringProp(
 				titleProjectID,
@@ -265,7 +419,8 @@ func (t *Tools) Register(s *mcp.Server) {
 		Name: "minder_get_profile",
 		Description: "Get a security profile by ID or name. " +
 			"Use profile_id for UUID lookup, or name for name lookup.",
-		Annotations: readOnlyAnnotations("Get Profile"),
+		Annotations:  readOnlyAnnotations("Get Profile"),
+		OutputSchema: outputSchema[*minderv1.Profile](),
 		InputSchema: objectSchema(nil,
 			prop(paramProfileID, stringProp(titleProfileID, "UUID of the profile. Mutually exclusive with name")),
 			prop(paramName, stringProp(titleProfileName, "Name of the profile. Mutually exclusive with profile_id")),
@@ -279,6 +434,8 @@ func (t *Tools) Register(s *mcp.Server) {
 			"Use profile_id for UUID lookup, or name for name lookup. " +
 			"Returns compliance status and detailed per-rule evaluation results for all entities.",
 		Annotations: readOnlyAnnotations("Get Profile Status"),
+		// The by-ID and by-name responses have the same fields.
+		OutputSchema: outputSchema[*minderv1.GetProfileStatusByNameResponse](),
 		InputSchema: objectSchema(nil,
 			prop(paramProfileID, stringProp(titleProfileID, "UUID of the profile. Mutually exclusive with name")),
 			prop(paramName, stringProp(titleProfileName, "Name of the profile. Mutually exclusive with profile_id")),
@@ -291,7 +448,8 @@ func (t *Tools) Register(s *mcp.Server) {
 		Name: "minder_list_rule_types",
 		Description: "List available rule types that can be used in profiles. " +
 			"Returns rule type names, descriptions, and parameter schemas.",
-		Annotations: readOnlyAnnotations("List Rule Types"),
+		Annotations:  readOnlyAnnotations("List Rule Types"),
+		OutputSchema: outputSchema[ruleTypeList](),
 		InputSchema: objectSchema(nil,
 			prop(paramProjectID, stringProp(
 				titleProjectID,
@@ -304,7 +462,8 @@ func (t *Tools) Register(s *mcp.Server) {
 		Name: "minder_get_rule_type",
 		Description: "Get a rule type by ID or name. " +
 			"Use rule_type_id for UUID lookup, or name for name lookup.",
-		Annotations: readOnlyAnnotations("Get Rule Type"),
+		Annotations:  readOnlyAnnotations("Get Rule Type"),
+		OutputSchema: outputSchema[*minderv1.RuleType](),
 		InputSchema: objectSchema(nil,
 			prop("rule_type_id", stringProp("Rule Type ID", "UUID of the rule type. Mutually exclusive with name")),
 			prop(paramName, stringProp("Rule Type Name", "Name of the rule type. Mutually exclusive with rule_type_id")),
@@ -317,7 +476,8 @@ func (t *Tools) Register(s *mcp.Server) {
 		Name: "minder_list_data_sources",
 		Description: "List data sources available for rule evaluations. " +
 			"Returns data source names, types, and configuration details.",
-		Annotations: readOnlyAnnotations("List Data Sources"),
+		Annotations:  readOnlyAnnotations("List Data Sources"),
+		OutputSchema: outputSchema[dataSourceList](),
 		InputSchema: objectSchema(nil,
 			prop(paramProjectID, stringProp(
 				titleProjectID,
@@ -330,7 +490,8 @@ func (t *Tools) Register(s *mcp.Server) {
 		Name: "minder_get_data_source",
 		Description: "Get a data source by ID or name. " +
 			"Use data_source_id for UUID lookup, or name for name lookup.",
-		Annotations: readOnlyAnnotations("Get Data Source"),
+		Annotations:  readOnlyAnnotations("Get Data Source"),
+		OutputSchema: outputSchema[*minderv1.DataSource](),
 		InputSchema: objectSchema(nil,
 			prop("data_source_id", stringProp("Data Source ID", "UUID of the data source. Mutually exclusive with name")),
 			prop(paramName, stringProp("Data Source Name", "Name of the data source. Mutually exclusive with data_source_id")),
@@ -343,7 +504,8 @@ func (t *Tools) Register(s *mcp.Server) {
 		Name: "minder_list_providers",
 		Description: "List configured providers (e.g., GitHub, GitLab). " +
 			"Returns provider names, types, and connection status. Supports cursor-based pagination.",
-		Annotations: readOnlyAnnotations("List Providers"),
+		Annotations:  readOnlyAnnotations("List Providers"),
+		OutputSchema: outputSchema[listPage[*minderv1.Provider]](),
 		InputSchema: objectSchema(nil,
 			prop(paramProjectID, stringProp(
 				titleProjectID,
@@ -362,7 +524,8 @@ func (t *Tools) Register(s *mcp.Server) {
 		Name: "minder_get_provider",
 		Description: "Get detailed information about a provider by its name. " +
 			"Returns provider configuration and capabilities.",
-		Annotations: readOnlyAnnotations("Get Provider"),
+		Annotations:  readOnlyAnnotations("Get Provider"),
+		OutputSchema: outputSchema[*minderv1.Provider](),
 		InputSchema: objectSchema([]string{paramName},
 			prop(paramName, stringProp("Provider Name", "Name of the provider to retrieve (e.g., 'github')")),
 			prop(paramProjectID, stringProp(
@@ -377,7 +540,8 @@ func (t *Tools) Register(s *mcp.Server) {
 		Name: "minder_list_artifacts",
 		Description: "List artifacts (container images, packages) tracked by Minder. " +
 			"Returns artifact names, versions, and associated repositories.",
-		Annotations: readOnlyAnnotations("List Artifacts"),
+		Annotations:  readOnlyAnnotations("List Artifacts"),
+		OutputSchema: outputSchema[artifactList](),
 		InputSchema: objectSchema(nil,
 			prop(paramProjectID, stringProp(
 				titleProjectID,
@@ -394,7 +558,8 @@ func (t *Tools) Register(s *mcp.Server) {
 		Name: "minder_get_artifact",
 		Description: "Get an artifact by ID or name. " +
 			"Use artifact_id for UUID lookup, or name for name lookup.",
-		Annotations: readOnlyAnnotations("Get Artifact"),
+		Annotations:  readOnlyAnnotations("Get Artifact"),
+		OutputSchema: outputSchema[*minderv1.Artifact](),
 		InputSchema: objectSchema(nil,
 			prop("artifact_id", stringProp("Artifact ID", "UUID of the artifact. Mutually exclusive with name")),
 			prop(paramName, stringProp(
@@ -412,7 +577,8 @@ func (t *Tools) Register(s *mcp.Server) {
 		Description: "List historical evaluation results for profile rules. " +
 			"Returns evaluation timestamps, statuses, and entity details with filtering support. " +
 			"Supports cursor-based pagination with total record count.",
-		Annotations: readOnlyAnnotations("List Evaluation History"),
+		Annotations:  readOnlyAnnotations("List Evaluation History"),
+		OutputSchema: outputSchema[resultList[*minderv1.EvaluationHistory]](),
 		InputSchema: objectSchema(nil,
 			prop(paramProjectID, stringProp(
 				titleProjectID,

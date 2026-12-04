@@ -24,7 +24,7 @@ func (t *Tools) listProjects(ctx context.Context, input listProjectsInput) (*mcp
 
 	projectID := input.ProjectID
 
-	var projects any
+	var projects []*minderv1.Project
 	if projectID != "" {
 		// List child projects of the specified parent
 		resp, err := client.Projects().ListChildProjects(ctx, &minderv1.ListChildProjectsRequest{
@@ -45,5 +45,5 @@ func (t *Tools) listProjects(ctx context.Context, input listProjectsInput) (*mcp
 		projects = resp.Projects
 	}
 
-	return marshalResult(projects)
+	return marshalResult(projectList{Projects: nonNil(projects)})
 }

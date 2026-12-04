@@ -247,12 +247,14 @@ export class MCPAppsClient {
     if (projectId) {
       args.project_id = projectId;
     }
-    // API returns array directly, wrap it for dashboard
-    const profiles = await this.callTool<Profile[]>(
+    // API returns { profiles: [...] }
+    const result = await this.callTool<Partial<ProfilesResult>>(
       'minder_list_profiles',
       args
     );
-    return { profiles: Array.isArray(profiles) ? profiles : [] };
+    return {
+      profiles: Array.isArray(result?.profiles) ? result.profiles : [],
+    };
   }
 
   async getProfileStatus(options: {

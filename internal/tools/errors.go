@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 
 	minderv1 "github.com/mindersec/minder/pkg/api/protobuf/go/minder/v1"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -31,11 +32,20 @@ func newToolResultText(text string) *mcp.CallToolResult {
 //
 //nolint:unparam // error return matches tool handler signature for direct return
 func marshalResult(v any) (*mcp.CallToolResult, error) {
+	// A nil result (e.g. a Get RPC returning no message) would encode as null,
+	// which is not valid structuredContent and fails the output schema.
+	if isNil(v) {
+		return newToolResultError("no result returned"), nil
+	}
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return newToolResultError("failed to marshal response: " + err.Error()), nil
 	}
-	return newToolResultText(string(data)), nil
+	res := newToolResultText(string(data))
+	// The same JSON as structured content, which the tool's output schema
+	// describes. json.RawMessage avoids encoding the value a second time.
+	res.StructuredContent = json.RawMessage(data)
+	return res, nil
 }
 
 // MapGRPCError converts a gRPC error to a user-friendly error message.
@@ -114,4 +124,14 @@ func checkHealth(ctx context.Context, client MinderClient) *mcp.CallToolResult {
 		}
 	}
 	return nil
+}
+
+// isNil reports whether v is nil or a nil pointer, map or slice.
+func isNil(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	k := rv.Kind()
+	return (k == reflect.Pointer || k == reflect.Map || k == reflect.Slice) && rv.IsNil()
 }

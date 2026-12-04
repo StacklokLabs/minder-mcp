@@ -46,7 +46,7 @@ func (t *Tools) listRuleTypes(ctx context.Context, input listRuleTypesInput) (*m
 		return newToolResultError(MapGRPCError(err)), nil
 	}
 
-	return marshalResult(ruleTypes)
+	return marshalResult(ruleTypeList{RuleTypes: nonNil(ruleTypes)})
 }
 
 func (t *Tools) getRuleType(ctx context.Context, input getRuleTypeInput) (*mcp.CallToolResult, error) {

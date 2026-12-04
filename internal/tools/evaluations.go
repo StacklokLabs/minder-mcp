@@ -126,9 +126,5 @@ func (t *Tools) listEvaluationHistory(ctx context.Context, input listEvaluationH
 	}
 
 	// Build response (pagination info not reliable when aggregating multiple projects)
-	result := map[string]any{
-		keyResults: evaluations,
-	}
-
-	return marshalResult(result)
+	return marshalResult(resultList[*minderv1.EvaluationHistory]{Results: nonNil(evaluations)})
 }

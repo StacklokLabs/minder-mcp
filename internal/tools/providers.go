@@ -52,16 +52,11 @@ func (t *Tools) listProviders(ctx context.Context, input listProvidersInput) (*m
 			return newToolResultError(MapGRPCError(err)), nil
 		}
 
-		result := map[string]any{
-			keyResults: resp.Providers,
-		}
-		if resp.Cursor != "" {
-			result[keyNextCursor] = resp.Cursor
-			result[keyHasMore] = true
-		} else {
-			result[keyHasMore] = false
-		}
-		return marshalResult(result)
+		return marshalResult(listPage[*minderv1.Provider]{
+			HasMore:    resp.Cursor != "",
+			NextCursor: resp.Cursor,
+			Results:    nonNil(resp.Providers),
+		})
 	}
 
 	// Multi-project aggregation - pagination not supported
@@ -83,12 +78,7 @@ func (t *Tools) listProviders(ctx context.Context, input listProvidersInput) (*m
 		return newToolResultError(MapGRPCError(err)), nil
 	}
 
-	result := map[string]any{
-		keyResults: providers,
-		keyHasMore: false,
-	}
-
-	return marshalResult(result)
+	return marshalResult(listPage[*minderv1.Provider]{Results: nonNil(providers)})
 }
 
 func (t *Tools) getProvider(ctx context.Context, input getProviderInput) (*mcp.CallToolResult, error) {

@@ -53,7 +53,7 @@ func (t *Tools) listArtifacts(ctx context.Context, input listArtifactsInput) (*m
 		return newToolResultError(MapGRPCError(err)), nil
 	}
 
-	return marshalResult(artifacts)
+	return marshalResult(artifactList{Artifacts: nonNil(artifacts)})
 }
 
 func (t *Tools) getArtifact(ctx context.Context, input getArtifactInput) (*mcp.CallToolResult, error) {

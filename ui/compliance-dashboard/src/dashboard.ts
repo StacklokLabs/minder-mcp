@@ -1,6 +1,7 @@
 import {
   MCPAppsClient,
   Profile,
+  ProfilesResult,
   ProfileStatusResult,
   ProfileStatusApiResponse,
   Repository,
@@ -200,10 +201,14 @@ function handleToolResult(result: ToolResultParams): void {
   }
 
   // Try to identify the data type and update accordingly
-  // API returns profiles as array directly
-  if (isProfilesArray(data)) {
-    console.log('[Dashboard] Received profiles data:', data.length, 'profiles');
-    profiles = data;
+  // minder_list_profiles returns { profiles: [...] }
+  if (isProfilesResult(data)) {
+    console.log(
+      '[Dashboard] Received profiles data:',
+      data.profiles.length,
+      'profiles'
+    );
+    profiles = data.profiles;
     updateSummaryCards();
     renderProfiles();
     // API returns profile status with nested profile_status object
@@ -234,12 +239,16 @@ function handleToolResult(result: ToolResultParams): void {
 }
 
 /**
- * Type guard for ProfilesResult - API returns array directly
+ * Type guard for ProfilesResult - API returns { profiles: [...] }
  */
-function isProfilesArray(data: unknown): data is Profile[] {
+function isProfilesResult(data: unknown): data is ProfilesResult {
+  if (typeof data !== 'object' || data === null || !('profiles' in data)) {
+    return false;
+  }
+  const list = (data as ProfilesResult).profiles;
   return (
-    Array.isArray(data) &&
-    data.every(
+    Array.isArray(list) &&
+    list.every(
       (item) => typeof item === 'object' && item !== null && 'name' in item
     )
   );

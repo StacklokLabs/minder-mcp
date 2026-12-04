@@ -41,8 +41,17 @@ func TestMarshalResult(t *testing.T) {
 		{
 			name:        "nil value",
 			input:       nil,
-			wantJSON:    "null",
-			wantIsError: false,
+			wantIsError: true,
+		},
+		{
+			name:        "nil pointer",
+			input:       (*struct{ Name string })(nil),
+			wantIsError: true,
+		},
+		{
+			name:        "nil slice",
+			input:       []string(nil),
+			wantIsError: true,
 		},
 		{
 			name:        "channel cannot be marshaled",
