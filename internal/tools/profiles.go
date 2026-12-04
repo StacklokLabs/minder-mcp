@@ -52,7 +52,7 @@ func (t *Tools) listProfiles(ctx context.Context, input listProfilesInput) (*mcp
 		return newToolResultError(MapGRPCError(err)), nil
 	}
 
-	return marshalResult(profiles)
+	return marshalResult(profileList{Profiles: nonNil(profiles)})
 }
 
 func (t *Tools) getProfile(ctx context.Context, input getProfileInput) (*mcp.CallToolResult, error) {

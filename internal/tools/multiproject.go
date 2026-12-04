@@ -4,6 +4,8 @@ import (
 	"context"
 
 	minderv1 "github.com/mindersec/minder/pkg/api/protobuf/go/minder/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // listAllProjects returns all accessible projects for the current user.
@@ -68,6 +70,10 @@ func findInProjects[T any](
 	projects, err := listAllProjects(ctx, client)
 	if err != nil {
 		return zero, err
+	}
+
+	if len(projects) == 0 {
+		return zero, status.Error(codes.NotFound, "no accessible projects to search")
 	}
 
 	// Search each project

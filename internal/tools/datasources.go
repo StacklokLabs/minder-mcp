@@ -48,7 +48,7 @@ func (t *Tools) listDataSources(ctx context.Context, input listDataSourcesInput)
 		return newToolResultError(MapGRPCError(err)), nil
 	}
 
-	return marshalResult(dataSources)
+	return marshalResult(dataSourceList{DataSources: nonNil(dataSources)})
 }
 
 func (t *Tools) getDataSource(ctx context.Context, input getDataSourceInput) (*mcp.CallToolResult, error) {

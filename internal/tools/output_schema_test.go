@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -11,6 +12,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -138,6 +141,11 @@ func TestToolOutputMatchesOutputSchema(t *testing.T) {
 		require.NoError(t, err)
 		var schema jsonschema.Schema
 		require.NoError(t, json.Unmarshal(raw, &schema))
+		// Clients on protocol versions before 2026-07-28 accept only object
+		// output schemas.
+		assert.Equal(t, "object", schema.Type, "%s: output schema root", tool.Name)
+		assert.Empty(t, schema.Types, "%s: output schema root", tool.Name)
+		assertNoAnySubschema(t, tool.Name, &schema)
 		resolved, err := schema.Resolve(nil)
 		require.NoError(t, err, tool.Name)
 		schemas[tool.Name] = resolved
@@ -179,6 +187,7 @@ func TestToolOutputMatchesOutputSchema(t *testing.T) {
 		require.NoError(t, err)
 		var instance any
 		require.NoError(t, json.Unmarshal(structured, &instance))
+		assert.IsType(t, map[string]any{}, instance, "%s: structured content must be an object", c.name)
 		require.NoError(t, schemas[c.tool].Validate(instance), "%s: output does not match the output schema", c.name)
 
 		// The text content is the same JSON, for clients without structured content.
@@ -191,6 +200,84 @@ func TestToolOutputMatchesOutputSchema(t *testing.T) {
 	for name := range schemas {
 		assert.True(t, covered[name], "%s is not called by this test", name)
 	}
+}
+
+// assertNoAnySubschema fails for a subschema that allows any value, such as the
+// `true` schema jsonschema.For infers for an interface field: it would leave
+// part of the output undescribed.
+func assertNoAnySubschema(t *testing.T, tool string, root *jsonschema.Schema) {
+	t.Helper()
+	raw, err := json.Marshal(root)
+	require.NoError(t, err)
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(raw, &doc))
+
+	var walk func(path string, schema any)
+	walk = func(path string, schema any) {
+		obj, ok := schema.(map[string]any)
+		if !ok || len(obj) == 0 {
+			assert.Fail(t, "a subschema allows any value", "%s: %s is %v", tool, path, schema)
+			return
+		}
+		for _, key := range []string{"properties", "$defs", "patternProperties"} {
+			if m, ok := obj[key].(map[string]any); ok {
+				for name, sub := range m {
+					walk(path+"/"+key+"/"+name, sub)
+				}
+			}
+		}
+		for _, key := range []string{"items", "additionalProperties"} {
+			if sub, ok := obj[key]; ok && sub != false {
+				walk(path+"/"+key, sub)
+			}
+		}
+		for _, key := range []string{"anyOf", "oneOf", "allOf", "prefixItems"} {
+			if l, ok := obj[key].([]any); ok {
+				for i, sub := range l {
+					walk(fmt.Sprintf("%s/%s/%d", path, key, i), sub)
+				}
+			}
+		}
+	}
+	walk("#", doc)
+}
+
+// Empty lists encode as [], and a get that returns no message is an error
+// result rather than null structured content.
+func TestToolOutputEmptyAndMissing(t *testing.T) {
+	t.Parallel()
+
+	m := newMockClient()
+	m.projects.listResp = &minderv1.ListProjectsResponse{Projects: []*minderv1.Project{{ProjectId: testProjectID}}}
+	m.profiles.listResp = &minderv1.ListProfilesResponse{}
+	m.artifacts.getByIDResp = &minderv1.GetArtifactByIdResponse{}
+	toolsInstance := newTestTools(m)
+	defer toolsInstance.Close()
+
+	res, err := toolsInstance.listProfiles(context.Background(), listProfilesInput{})
+	require.NoError(t, err)
+	require.False(t, res.IsError, getResultText(t, res))
+	assert.JSONEq(t, `{"profiles": []}`, getResultText(t, res))
+
+	res, err = toolsInstance.getArtifact(context.Background(), getArtifactInput{ArtifactID: testEntityID})
+	require.NoError(t, err)
+	assert.True(t, res.IsError)
+	assert.Nil(t, res.StructuredContent)
+}
+
+// findInProjects reports not found, not a nil result, when there is no
+// project to search.
+func TestFindInProjectsNoProjects(t *testing.T) {
+	t.Parallel()
+
+	m := newMockClient()
+	m.projects.listResp = &minderv1.ListProjectsResponse{}
+	got, err := findInProjects(context.Background(), m, "", func(_ context.Context, _ string) (*minderv1.Project, error) {
+		t.Fatal("no project to search")
+		return nil, nil
+	})
+	assert.Nil(t, got)
+	assert.Equal(t, codes.NotFound, status.Code(err))
 }
 
 // A paged list keeps the JSON keys the map it replaced produced.

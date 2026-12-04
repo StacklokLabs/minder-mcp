@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"reflect"
 	"strings"
 	"time"
@@ -55,6 +56,37 @@ type resultList[T any] struct {
 	Results []T `json:"results"`
 }
 
+// The results of the list tools that return one kind of object. Every tool
+// result is a JSON object, which MCP clients on protocol versions before
+// 2026-07-28 require of structuredContent and outputSchema. The keys follow the
+// matching Minder List*Response, except artifacts: ListArtifactsResponse uses
+// "results", which the compliance dashboard reads as a repository list.
+type (
+	projectList struct {
+		Projects []*minderv1.Project `json:"projects"`
+	}
+	profileList struct {
+		Profiles []*minderv1.Profile `json:"profiles"`
+	}
+	ruleTypeList struct {
+		RuleTypes []*minderv1.RuleType `json:"rule_types"`
+	}
+	dataSourceList struct {
+		DataSources []*minderv1.DataSource `json:"data_sources"`
+	}
+	artifactList struct {
+		Artifacts []*minderv1.Artifact `json:"artifacts"`
+	}
+)
+
+// nonNil returns an empty slice for nil, so a list encodes as [] rather than null.
+func nonNil[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}
+
 // JSON Schema type names used in selfMarshalingTypes.
 const (
 	jsonArray  = "array"
@@ -79,13 +111,83 @@ var selfMarshalingTypes = map[reflect.Type]*jsonschema.Schema{
 	reflect.TypeFor[minderv1.RuleTypeReleasePhase](): {Type: jsonString},
 }
 
+// oneofFields lists the protobuf oneof fields in tool results with the wrapper
+// types that implement them. A oneof is a Go interface, which jsonschema.For
+// describes as any value. encoding/json writes the wrapper struct, such as
+// {"Rest": {...}} for DataSource_Rest, or null when the oneof is unset. A
+// oneof whose wrappers hold another oneof is listed after it.
+var oneofFields = []struct {
+	field    reflect.StructField
+	wrappers []reflect.Type
+}{
+	{
+		oneofField[minderv1.RestDataSource_Def]("Body"),
+		[]reflect.Type{
+			reflect.TypeFor[minderv1.RestDataSource_Def_Bodyobj](),
+			reflect.TypeFor[minderv1.RestDataSource_Def_Bodystr](),
+			reflect.TypeFor[minderv1.RestDataSource_Def_BodyFromField](),
+		},
+	},
+	{
+		oneofField[minderv1.DataSource]("Driver"),
+		[]reflect.Type{
+			reflect.TypeFor[minderv1.DataSource_Structured](),
+			reflect.TypeFor[minderv1.DataSource_Rest](),
+		},
+	},
+	{
+		oneofField[minderv1.ProviderParameter]("Parameters"),
+		[]reflect.Type{reflect.TypeFor[minderv1.ProviderParameter_GithubApp]()},
+	},
+	{
+		oneofField[minderv1.DepsType]("EntityType"),
+		[]reflect.Type{
+			reflect.TypeFor[minderv1.DepsType_Repo](),
+			reflect.TypeFor[minderv1.DepsType_Pr](),
+		},
+	},
+}
+
+func oneofField[T any](name string) reflect.StructField {
+	f, ok := reflect.TypeFor[T]().FieldByName(name)
+	if !ok || f.Type.Kind() != reflect.Interface || f.Tag.Get("protobuf_oneof") == "" {
+		panic(fmt.Sprintf("%s.%s is not a oneof field", reflect.TypeFor[T](), name))
+	}
+	return f
+}
+
+// typeSchemas are the schemas jsonschema.For uses for the types it cannot
+// infer from the Go fields.
+var typeSchemas = func() map[reflect.Type]*jsonschema.Schema {
+	m := maps.Clone(selfMarshalingTypes)
+	for _, o := range oneofFields {
+		anyOf := []*jsonschema.Schema{{Type: "null"}}
+		for _, w := range o.wrappers {
+			s, err := jsonschema.ForType(w, &jsonschema.ForOptions{TypeSchemas: m})
+			if err != nil {
+				panic(fmt.Sprintf("inferring schema for %s: %v", w, err))
+			}
+			anyOf = append(anyOf, s)
+		}
+		m[o.field.Type] = &jsonschema.Schema{AnyOf: anyOf}
+	}
+	return m
+}()
+
 // outputSchema infers a tool's output schema from the Go type it returns. The
 // structured content is that value encoded with encoding/json, the same as the
 // text content, so the schema matches what the tool sends.
 func outputSchema[T any]() *jsonschema.Schema {
-	s, err := jsonschema.For[T](&jsonschema.ForOptions{TypeSchemas: selfMarshalingTypes})
+	// A pointer result would make the root type ["null", "object"]. Tools never
+	// return a null result (marshalResult turns one into an error), so infer
+	// from the pointed-to type, as go-sdk does for typed outputs.
+	t := reflect.TypeFor[T]()
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	s, err := jsonschema.ForType(t, &jsonschema.ForOptions{TypeSchemas: typeSchemas})
 	if err != nil {
-		panic(fmt.Sprintf("inferring output schema for %T: %v", *new(T), err))
+		panic(fmt.Sprintf("inferring output schema for %s: %v", t, err))
 	}
 	return s
 }
@@ -238,7 +340,7 @@ func (t *Tools) Register(s *mcp.Server) {
 			"If project_id is provided, lists child projects of that project. " +
 			"Otherwise, lists all top-level accessible projects.",
 		Annotations:  readOnlyAnnotations("List Projects"),
-		OutputSchema: outputSchema[[]*minderv1.Project](),
+		OutputSchema: outputSchema[projectList](),
 		InputSchema: objectSchema(nil,
 			prop(paramProjectID, stringProp(
 				titleProjectID,
@@ -303,7 +405,7 @@ func (t *Tools) Register(s *mcp.Server) {
 		Description: "List security profiles configured in Minder. " +
 			"Returns profile names, IDs, and associated rule configurations.",
 		Annotations:  readOnlyAnnotations("List Profiles"),
-		OutputSchema: outputSchema[[]*minderv1.Profile](),
+		OutputSchema: outputSchema[profileList](),
 		InputSchema: objectSchema(nil,
 			prop(paramProjectID, stringProp(
 				titleProjectID,
@@ -347,7 +449,7 @@ func (t *Tools) Register(s *mcp.Server) {
 		Description: "List available rule types that can be used in profiles. " +
 			"Returns rule type names, descriptions, and parameter schemas.",
 		Annotations:  readOnlyAnnotations("List Rule Types"),
-		OutputSchema: outputSchema[[]*minderv1.RuleType](),
+		OutputSchema: outputSchema[ruleTypeList](),
 		InputSchema: objectSchema(nil,
 			prop(paramProjectID, stringProp(
 				titleProjectID,
@@ -375,7 +477,7 @@ func (t *Tools) Register(s *mcp.Server) {
 		Description: "List data sources available for rule evaluations. " +
 			"Returns data source names, types, and configuration details.",
 		Annotations:  readOnlyAnnotations("List Data Sources"),
-		OutputSchema: outputSchema[[]*minderv1.DataSource](),
+		OutputSchema: outputSchema[dataSourceList](),
 		InputSchema: objectSchema(nil,
 			prop(paramProjectID, stringProp(
 				titleProjectID,
@@ -439,7 +541,7 @@ func (t *Tools) Register(s *mcp.Server) {
 		Description: "List artifacts (container images, packages) tracked by Minder. " +
 			"Returns artifact names, versions, and associated repositories.",
 		Annotations:  readOnlyAnnotations("List Artifacts"),
-		OutputSchema: outputSchema[[]*minderv1.Artifact](),
+		OutputSchema: outputSchema[artifactList](),
 		InputSchema: objectSchema(nil,
 			prop(paramProjectID, stringProp(
 				titleProjectID,

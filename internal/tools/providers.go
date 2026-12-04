@@ -55,7 +55,7 @@ func (t *Tools) listProviders(ctx context.Context, input listProvidersInput) (*m
 		return marshalResult(listPage[*minderv1.Provider]{
 			HasMore:    resp.Cursor != "",
 			NextCursor: resp.Cursor,
-			Results:    resp.Providers,
+			Results:    nonNil(resp.Providers),
 		})
 	}
 
@@ -78,7 +78,7 @@ func (t *Tools) listProviders(ctx context.Context, input listProvidersInput) (*m
 		return newToolResultError(MapGRPCError(err)), nil
 	}
 
-	return marshalResult(listPage[*minderv1.Provider]{Results: providers})
+	return marshalResult(listPage[*minderv1.Provider]{Results: nonNil(providers)})
 }
 
 func (t *Tools) getProvider(ctx context.Context, input getProviderInput) (*mcp.CallToolResult, error) {

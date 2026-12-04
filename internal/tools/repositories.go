@@ -63,7 +63,7 @@ func (t *Tools) listRepositories(ctx context.Context, input listRepositoriesInpu
 		return marshalResult(listPage[*minderv1.Repository]{
 			HasMore:    resp.Cursor != "",
 			NextCursor: resp.Cursor,
-			Results:    resp.Results,
+			Results:    nonNil(resp.Results),
 		})
 	}
 
@@ -89,7 +89,7 @@ func (t *Tools) listRepositories(ctx context.Context, input listRepositoriesInpu
 		return newToolResultError(MapGRPCError(err)), nil
 	}
 
-	return marshalResult(listPage[*minderv1.Repository]{Results: repos})
+	return marshalResult(listPage[*minderv1.Repository]{Results: nonNil(repos)})
 }
 
 func (t *Tools) getRepository(ctx context.Context, input getRepositoryInput) (*mcp.CallToolResult, error) {
